@@ -558,6 +558,25 @@ function drawSeries(canvas, series, max, dots) {
   }
 }
 
+function statusPie(entries, expanded) {
+  const total = entries.reduce((sum, entry) => sum + entry.value, 0);
+  if (!total) return '<p class="board-muted">Нет данных по статусам</p>';
+  let angle = 0;
+  const slices = entries.filter(entry => entry.value > 0).map(entry => {
+    const start = angle;
+    angle += entry.value / total * 360;
+    return entry.color + ' ' + start + 'deg ' + angle + 'deg';
+  });
+  return '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:6px 0">'+
+    '<span aria-hidden="true" style="display:block;flex:none;width:'+ (expanded ? 160 : 86) +
+    'px;aspect-ratio:1;border-radius:50%;background:conic-gradient('+slices.join(',')+')"></span>'+
+    '<span style="display:grid;gap:5px;font-size:12px">'+entries.map(entry=>
+      '<span><span aria-hidden="true" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:'+
+      entry.color+';margin-right:6px"></span>'+escapeHtml(entry.label)+' · '+escapeHtml(entry.display)+' · '+
+      (entry.value/total).toLocaleString('ru-RU',{style:'percent',maximumFractionDigits:1})+'</span>').join('')+
+    '</span></div>';
+}
+
 function renderChart(kind,target,expanded) {
   const {points,pace,lines,intervals}=analyticsState;
   if(kind==='plan'||kind==='pace') {
@@ -578,12 +597,13 @@ function renderChart(kind,target,expanded) {
     target.innerHTML=chartBars(lines.map(row=>({label:'№'+row.line,value:row.paint,display:kgText(row.paint)})))+
       (expanded?'<div class="board-actions">'+lines.map(row=>'<button onclick="openAnalytics('+row.line+',analyticsState.range)">Линия №'+row.line+'</button>').join('')+'</div>':'');
   } else {
+    const entries = statusesForChart.map((status,i) => {
+      const ms = intervals.filter(row => row.status === status).reduce((sum,row) => sum + row.ms,0);
+      return {label:status,value:ms,display:hoursText(ms),color:statusColors[i]};
+    });
     target.innerHTML=(expanded ? '<p><strong>Доступность · '+availabilityText(intervals)+
       '</strong></p><p class="board-muted">Время в работе ÷ время по четырём статусам. Участки без статуса исключены.</p>' : '')+
-      chartBars(statusesForChart.map((status,i)=>{
-      const ms=intervals.filter(row=>row.status===status).reduce((sum,row)=>sum+row.ms,0);
-      return {label:status,value:ms,display:hoursText(ms),color:statusColors[i]};
-    }))+(expanded?'<button onclick="showRepairPareto()">Парето по ремонту</button>':'');
+      (analyticsState.line ? statusPie(entries,expanded) : chartBars(entries))+(expanded?'<button onclick="showRepairPareto()">Парето по ремонту</button>':'');
     if (expanded && !analyticsState.line) target.insertAdjacentHTML('beforeend', '<h3>Доступность по линиям</h3><table><thead><tr><th>Линия</th><th>Доступность</th></tr></thead><tbody>'+
       lines.map(row=>'<tr><td>№'+row.line+'</td><td>'+availabilityText(intervals.filter(item=>item.line===row.line))+
         '</td></tr>').join('')+'</tbody></table><h3>Остановки по линиям</h3>'+chartBars(lines.map(row=>{
