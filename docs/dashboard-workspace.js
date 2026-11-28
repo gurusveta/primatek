@@ -577,21 +577,59 @@ function statusPie(entries, expanded) {
     '</span></div>';
 }
 
+function renderPaceChart(target, pace, expanded) {
+  const stages = {unit:'Обычная партия',finished:'Готовая краска',comp1:'Компонент 1',comp2:'Компонент 2'};
+  const points = pace.map(row => ({
+    time: Date.parse(row.measured_at), date: dateText(row.measured_at),
+    stage: stages[row.production_stage] || 'Этап не указан',
+    rate: Math.round(72000000 / row.elapsed_ms)
+  })).filter(point => Number.isFinite(point.time) && Number.isFinite(point.rate) && point.rate > 0);
+  if (!points.length) {
+    target.textContent = 'Замеров пока нет';
+    return;
+  }
+  if (points.length === 1) {
+    const point = points[0];
+    target.textContent = [expanded ? point.rate + ' кг/ч' : '', point.date, point.stage].filter(Boolean).join(' · ');
+    return;
+  }
+
+  const first = points[0], last = points.at(-1);
+  const span = last.time - first.time;
+  const max = points.reduce((limit, point) => Math.max(limit, point.rate), 1);
+  target.innerHTML = '<span style="display:block;position:relative;margin:12px 7px 4px;border-left:1px solid #8395ab;'+
+    'border-bottom:1px solid #8395ab;height:'+(expanded?180:82)+'px">'+
+    points.map(point => {
+      const x = span ? (point.time-first.time)/span*100 : 50;
+      const y = 94-point.rate/max*86;
+      const detail = point.rate+' кг/ч · '+point.date+' · '+point.stage;
+      return '<span title="'+escapeAttribute(detail)+'" style="position:absolute;left:'+x+'%;top:'+y+
+        '%;width:10px;height:10px;transform:translate(-50%,-50%);background:#8bc1fa;border-radius:50%"></span>';
+    }).join('')+'</span><span class="board-muted" style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px">'+
+    '<span>'+escapeHtml(first.date)+'</span>'+(span?'<span>'+escapeHtml(last.date)+'</span>':'')+'</span>';
+
+  if (expanded) target.insertAdjacentHTML('beforeend','<div class="scroll-table"><table><thead><tr>'+
+    '<th>Замер</th><th>Этап</th><th>Темп</th></tr></thead><tbody>'+
+    points.map(point=>'<tr><td>'+escapeHtml(point.date)+'</td><td>'+escapeHtml(point.stage)+'</td><td>'+point.rate+' кг/ч</td></tr>').join('')+
+    '</tbody></table></div>');
+}
+
 function renderChart(kind,target,expanded) {
   const {points,pace,lines,intervals}=analyticsState;
-  if(kind==='plan'||kind==='pace') {
+  if (kind === 'pace') {
+    renderPaceChart(target, pace, expanded);
+  } else if (kind === 'plan') {
     let fact=0,plan=0;
-    const series=kind==='plan' ? [
+    const series=[
       {color:'#b8c6d5',dashed:true,values:points.map(p=>plan+=p.plan)},
-      {color:'#8bc1fa',values:points.map(p=>fact+=p.paint)}] :
-      [{color:'#8bc1fa',values:pace.map(row=>Math.round(72000000/row.elapsed_ms))}];
-    target.innerHTML='<canvas width="'+(expanded?720:320)+'" height="'+(expanded?240:100)+'" aria-label="'+(kind==='plan'?'Накопленный план и выпуск':'Отдельные замеры темпа')+'"></canvas>'+
-      (kind==='plan'?'<span class="board-muted">Пунктир — план · синяя линия — факт</span>':'');
-    drawSeries(target.querySelector('canvas'),series,Math.max(1,...series.flatMap(item=>item.values)),kind==='pace');
+      {color:'#8bc1fa',values:points.map(p=>fact+=p.paint)}
+    ];
+    target.innerHTML='<canvas width="'+(expanded?720:320)+'" height="'+(expanded?240:100)+'" aria-label="Накопленный план и выпуск"></canvas>'+
+      '<span class="board-muted">Пунктир — план · синяя линия — факт</span>';
+    drawSeries(target.querySelector('canvas'),series,Math.max(1,...series.flatMap(item=>item.values)),false);
     if(expanded) target.insertAdjacentHTML('beforeend','<div class="scroll-table"><table><thead><tr>'+
-      (kind==='plan'?'<th>Период</th><th>План</th><th>Факт</th>':'<th>Замер</th><th>Этап</th><th>Темп</th>')+
-      '</tr></thead><tbody>'+(kind==='plan'?points.map(p=>'<tr><td>'+escapeHtml(p.label)+'</td><td>'+kgText(p.plan)+'</td><td>'+kgText(p.paint)+'</td></tr>'):
-        pace.map(row=>'<tr><td>'+dateText(row.measured_at)+'</td><td>'+escapeHtml(({unit:'Обычная партия',finished:'Готовая краска',comp1:'Компонент 1',comp2:'Компонент 2'})[row.production_stage]||'—')+'</td><td>'+Math.round(72000000/row.elapsed_ms)+' кг/ч</td></tr>')).join('')+
+      '<th>Период</th><th>План</th><th>Факт</th></tr></thead><tbody>'+
+      points.map(p=>'<tr><td>'+escapeHtml(p.label)+'</td><td>'+kgText(p.plan)+'</td><td>'+kgText(p.paint)+'</td></tr>').join('')+
       '</tbody></table></div>');
   } else if(kind==='lines') {
     target.innerHTML=chartBars(lines.map(row=>({label:'№'+row.line,value:row.paint,display:kgText(row.paint)})))+
