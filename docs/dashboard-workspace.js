@@ -1,3 +1,4 @@
+const supervisorColors = {'Шарапов':'#8bc1fa','Токин':'#8de0b6','Крылова':'#edbb86'};
 function groupDashboardRows(rows, keyOf) {
   const groups = new Map();
   for (const row of rows) {
@@ -473,7 +474,7 @@ async function loadAnalytics(line) {
     const [rows,plans,owners,pace,seeds] = await Promise.all([
       rangeReports(range,line),
       readPages(()=>client.from('shift_plans').select('*').gte('plan_date',range.from).lte('plan_date',range.to),'plan_date'),
-      supervisor ? readPages(()=>client.from('supervisor_shift_reports').select('shift_key').eq('supervisor',supervisor)
+      !line ? readPages(()=>client.from('supervisor_shift_reports').select('shift_key,supervisor')
         .gte('shift_key',range.from+'|ДЕНЬ').lte('shift_key',range.to+'|НОЧЬ'),'shift_key') : null,
       line ? readPages(()=>client.from('line_pace_measurements').select('*').eq('line_number',line)
         .gte('shift_key',range.from+'|ДЕНЬ').lte('shift_key',range.to+'|НОЧЬ'),'id') : [],
@@ -486,16 +487,18 @@ async function loadAnalytics(line) {
       }))
     ]);
     if (request !== analyticsRequest || !output.isConnected) return;
-    const keys = owners ? new Set(owners.map(row=>row.shift_key)) : null;
+    const ownerByShift = new Map((owners || []).map(row => [row.shift_key,row.supervisor]));
+    const keys = supervisor ? new Set((owners || []).filter(row=>row.supervisor===supervisor).map(row=>row.shift_key)) : null;
+    const bySupervisor = Object.keys(supervisorColors).filter(name=>!supervisor || name===supervisor)
+      .map(name=>({name,paint:0,plannedPaint:0,plan:0,shifts:0}));
     const produced = rows.filter(row=>productionEvents.includes(row.event_type)&&(!keys||keys.has(periodKeyForEvent(row))));
     const periods = new Map();
     const bucket = key => range.from===range.to ? key : key.split('|')[0];
     const point = key => {
       const id=bucket(key);
-      if(!periods.has(id)) periods.set(id,{label:id.replace('|',' · '),paint:0,plan:0});
+      if(!periods.has(id)) periods.set(id,{label:id.replace('|',' · '),paint:0,plan:0,bySupervisor:{}});
       return periods.get(id);
     };
-    for (const row of produced) point(periodKeyForEvent(row)).paint += shiftTotals([row]).paint;
     const planned = {};
     for (const row of plans) {
       const key=row.plan_date+'|'+row.shift;
@@ -506,6 +509,27 @@ async function loadAnalytics(line) {
       else entry.lines+=Number(row.plan_kg)||0;
     }
     for (const [key,plan] of Object.entries(planned)) point(key).plan+=plan.general||plan.lines;
+    for (const row of produced) {
+      const key = periodKeyForEvent(row);
+      const period = point(key);
+      const paint = shiftTotals([row]).paint;
+      period.paint += paint;
+      if (line) continue;
+      const name = ownerByShift.get(key) || 'Без начальника';
+      period.bySupervisor[name] = (period.bySupervisor[name] || 0) + paint;
+      const summary = bySupervisor.find(item=>item.name===name);
+      if (summary) {
+        summary.paint += paint;
+        if (planned[key]?.general || planned[key]?.lines) summary.plannedPaint += paint;
+      }
+    }
+    for (const [key,name] of ownerByShift) {
+      const summary = bySupervisor.find(item=>item.name===name);
+      if (summary) {
+        summary.shifts++;
+        summary.plan += planned[key]?.general || planned[key]?.lines || 0;
+      }
+    }
     const points=[...periods.entries()].sort(([a],[b])=>a.localeCompare(b)).map(([,p])=>p);
     const intervals=statusIntervals(rows,seeds.filter(Boolean),range);
     const scoped = keys ? intervals.flatMap(interval => [...keys].flatMap(key => {
@@ -515,7 +539,7 @@ async function loadAnalytics(line) {
       const ms = Math.min(shiftStart+43200000,originalStart+interval.ms)-Math.max(shiftStart,originalStart);
       return ms>0 ? [{...interval,ms}] : [];
     })) : intervals;
-    analyticsState={line,range,supervisor,points,intervals:scoped,pace:pace.sort((a,b)=>Date.parse(a.measured_at)-Date.parse(b.measured_at)),
+    analyticsState={line,range,supervisor,points,bySupervisor,intervals:scoped,pace:pace.sort((a,b)=>Date.parse(a.measured_at)-Date.parse(b.measured_at)),
       lines:PRIMATEK_LINES.map(number=>({line:number,...shiftTotals(produced.filter(row=>Number(row.line_number)===number))}))};
     const plan=points.reduce((sum,p)=>sum+p.plan,0), fact=points.reduce((sum,p)=>sum+p.paint,0);
     const last=analyticsState.pace.at(-1);
@@ -614,18 +638,37 @@ function renderPaceChart(target, pace, expanded) {
     '</tbody></table></div>');
 }
 
+function cumulativeValues(points, read) {
+  let total = 0;
+  return points.map(point=>total+=read(point));
+}
+
+function supervisorComparison(groups) {
+  if (!groups.length) return '';
+  return '<div class="board-muted">'+groups.map(item=>'<div><strong>'+escapeHtml(item.name)+'</strong> · '+
+    kgText(item.paint)+' · '+(item.plan ? Math.round(item.plannedPaint/item.plan*100)+'% своего плана' : 'план не задан')+
+    '</div>').join('')+'</div>';
+}
+
 function renderChart(kind,target,expanded) {
   const {points,pace,lines,intervals}=analyticsState;
   if (kind === 'pace') {
     renderPaceChart(target, pace, expanded);
   } else if (kind === 'plan') {
-    let fact=0,plan=0;
-    const series=[
-      {color:'#b8c6d5',dashed:true,values:points.map(p=>plan+=p.plan)},
-      {color:'#8bc1fa',values:points.map(p=>fact+=p.paint)}
-    ];
+    const groups = analyticsState.line ? [] : analyticsState.bySupervisor.filter(item=>item.shifts);
+    const named = groups.map(item=>item.name);
+    if (!analyticsState.line && points.some(point=>point.bySupervisor['Без начальника'])) named.push('Без начальника');
+    const series = [{color:'#b8c6d5',dashed:true,values:cumulativeValues(points,p=>p.plan)}];
+    if (analyticsState.line) series.push({color:'#8bc1fa',values:cumulativeValues(points,p=>p.paint)});
+    else for (const name of named) {
+      series.push({color:supervisorColors[name] || '#d1a8df',values:cumulativeValues(points,p=>p.bySupervisor[name] || 0)});
+    }
+    const legend = analyticsState.line ? 'Пунктир — план · синяя линия — факт' :
+      'Пунктир — '+(analyticsState.supervisor ? 'план смен начальника' : 'общий план цеха') +
+      named.map(name=>'<br><span aria-hidden="true" style="color:'+(supervisorColors[name]||'#d1a8df')+
+        '">●</span> '+escapeHtml(name)).join('');
     target.innerHTML='<canvas width="'+(expanded?720:320)+'" height="'+(expanded?240:100)+'" aria-label="Накопленный план и выпуск"></canvas>'+
-      '<span class="board-muted">Пунктир — план · синяя линия — факт</span>';
+      '<span class="board-muted">'+legend+'</span>' + (!analyticsState.line ? supervisorComparison(groups) : '');
     drawSeries(target.querySelector('canvas'),series,Math.max(1,...series.flatMap(item=>item.values)),false);
     if(expanded) target.insertAdjacentHTML('beforeend','<div class="scroll-table"><table><thead><tr>'+
       '<th>Период</th><th>План</th><th>Факт</th></tr></thead><tbody>'+
@@ -658,7 +701,7 @@ const analyticsTitles = {
 
 function analyticsExportControls(kind = 'all') {
   const kinds = analyticsState.line ? ['plan','pace','status','repairs'] : ['plan','lines','status','repairs'];
-  return '<div class="board-actions"><label>Скачать<select aria-label="Раздел аналитики">'+
+  return '<div class="board-actions"><label>Скачать<select aria-label="Раздел аналитики" style="color-scheme:dark;background:#293442;color:#edf3fa;border:1px solid #70879f;border-radius:6px;padding:7px;margin-left:6px">'+
     (kind === 'all' ? '<option value="all">Вся аналитика</option>' : '')+
     kinds.filter(key => kind === 'all' || key === kind).map(key =>
       '<option value="'+key+'">'+analyticsTitles[key]+'</option>').join('')+
@@ -669,7 +712,9 @@ function analyticsExportControls(kind = 'all') {
 function analyticsTables(state) {
   const tables = {
     plan: state.points.map(point => ({Период:point.label,'План, кг':point.plan,'Факт, кг':point.paint,
-      'Отклонение, кг':point.paint-point.plan})),
+      'Отклонение, кг':point.paint-point.plan,
+      ...(!state.line ? Object.fromEntries(Object.keys(supervisorColors).filter(name=>!state.supervisor||state.supervisor===name)
+        .map(name=>[name+', кг',point.bySupervisor[name]||0])) : {})})),
     pace: state.pace.map(row => ({Замер:dateText(row.measured_at),
       Этап:({unit:'Обычная партия',finished:'Готовая краска',comp1:'Компонент 1',comp2:'Компонент 2'})[row.production_stage] || '—',
       'Темп, кг/ч':Math.round(72000000/row.elapsed_ms)})),
