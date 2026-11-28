@@ -515,11 +515,11 @@ async function loadAnalytics(line) {
       const ms = Math.min(shiftStart+43200000,originalStart+interval.ms)-Math.max(shiftStart,originalStart);
       return ms>0 ? [{...interval,ms}] : [];
     })) : intervals;
-    analyticsState={line,range,points,intervals:scoped,pace:pace.sort((a,b)=>Date.parse(a.measured_at)-Date.parse(b.measured_at)),
+    analyticsState={line,range,supervisor,points,intervals:scoped,pace:pace.sort((a,b)=>Date.parse(a.measured_at)-Date.parse(b.measured_at)),
       lines:PRIMATEK_LINES.map(number=>({line:number,...shiftTotals(produced.filter(row=>Number(row.line_number)===number))}))};
     const plan=points.reduce((sum,p)=>sum+p.plan,0), fact=points.reduce((sum,p)=>sum+p.paint,0);
     const last=analyticsState.pace.at(-1);
-    output.innerHTML='<div class="analytics-grid">'+
+    output.innerHTML=analyticsExportControls()+'<div class="analytics-grid">'+
       previewChart('plan','План и факт',plan?Math.round(fact/plan*100)+'% · '+kgText(fact):kgText(fact)+' · план не задан')+
       (line ? previewChart('pace','Темп линии',last?Math.round(72000000/last.elapsed_ms)+' кг/ч':'Замеров пока нет') :
         previewChart('lines','Выпуск по линиям',kgText(fact)))+
@@ -569,7 +569,7 @@ function statusPie(entries, expanded) {
   });
   return '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:6px 0">'+
     '<span aria-hidden="true" style="display:block;flex:none;width:'+ (expanded ? 160 : 86) +
-    'px;aspect-ratio:1;border-radius:50%;background:conic-gradient('+slices.join(',')+')"></span>'+
+    'px;aspect-ratio:1;border-radius:50%;print-color-adjust:exact;-webkit-print-color-adjust:exact;background:conic-gradient('+slices.join(',')+')"></span>'+
     '<span style="display:grid;gap:5px;font-size:12px">'+entries.map(entry=>
       '<span><span aria-hidden="true" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:'+
       entry.color+';margin-right:6px"></span>'+escapeHtml(entry.label)+' · '+escapeHtml(entry.display)+' · '+
@@ -604,7 +604,7 @@ function renderPaceChart(target, pace, expanded) {
       const y = 94-point.rate/max*86;
       const detail = point.rate+' кг/ч · '+point.date+' · '+point.stage;
       return '<span title="'+escapeAttribute(detail)+'" style="position:absolute;left:'+x+'%;top:'+y+
-        '%;width:10px;height:10px;transform:translate(-50%,-50%);background:#8bc1fa;border-radius:50%"></span>';
+        '%;width:10px;height:10px;transform:translate(-50%,-50%);background:#8bc1fa;border-radius:50%;print-color-adjust:exact;-webkit-print-color-adjust:exact"></span>';
     }).join('')+'</span><span class="board-muted" style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px">'+
     '<span>'+escapeHtml(first.date)+'</span>'+(span?'<span>'+escapeHtml(last.date)+'</span>':'')+'</span>';
 
@@ -641,7 +641,7 @@ function renderChart(kind,target,expanded) {
     });
     target.innerHTML=(expanded ? '<p><strong>Доступность · '+availabilityText(intervals)+
       '</strong></p><p class="board-muted">Время в работе ÷ время по четырём статусам. Участки без статуса исключены.</p>' : '')+
-      (analyticsState.line ? statusPie(entries,expanded) : chartBars(entries))+(expanded?'<button onclick="showRepairPareto()">Парето по ремонту</button>':'');
+      statusPie(entries,expanded)+(expanded?'<button onclick="showRepairPareto()">Парето по ремонту</button>':'');
     if (expanded && !analyticsState.line) target.insertAdjacentHTML('beforeend', '<h3>Доступность по линиям</h3><table><thead><tr><th>Линия</th><th>Доступность</th></tr></thead><tbody>'+
       lines.map(row=>'<tr><td>№'+row.line+'</td><td>'+availabilityText(intervals.filter(item=>item.line===row.line))+
         '</td></tr>').join('')+'</tbody></table><h3>Остановки по линиям</h3>'+chartBars(lines.map(row=>{
@@ -651,10 +651,97 @@ function renderChart(kind,target,expanded) {
   }
 }
 
+const analyticsTitles = {
+  plan:'План и факт', pace:'Темп линии', lines:'Выпуск по линиям',
+  status:'Время по статусам', repairs:'Ремонты'
+};
+
+function analyticsExportControls(kind = 'all') {
+  const kinds = analyticsState.line ? ['plan','pace','status','repairs'] : ['plan','lines','status','repairs'];
+  return '<div class="board-actions"><label>Скачать<select aria-label="Раздел аналитики">'+
+    (kind === 'all' ? '<option value="all">Вся аналитика</option>' : '')+
+    kinds.filter(key => kind === 'all' || key === kind).map(key =>
+      '<option value="'+key+'">'+analyticsTitles[key]+'</option>').join('')+
+    '</select></label><button onclick="exportAnalytics(this.parentElement.querySelector(\'select\').value)">Excel</button>'+
+    '<button onclick="printAnalytics(this.parentElement.querySelector(\'select\').value)">Печать / PDF</button></div>';
+}
+
+function analyticsTables(state) {
+  const tables = {
+    plan: state.points.map(point => ({Период:point.label,'План, кг':point.plan,'Факт, кг':point.paint,
+      'Отклонение, кг':point.paint-point.plan})),
+    pace: state.pace.map(row => ({Замер:dateText(row.measured_at),
+      Этап:({unit:'Обычная партия',finished:'Готовая краска',comp1:'Компонент 1',comp2:'Компонент 2'})[row.production_stage] || '—',
+      'Темп, кг/ч':Math.round(72000000/row.elapsed_ms)})),
+    lines: state.lines.map(row => ({Линия:row.line,'Готовая краска, кг':row.paint,
+      'Полукомпоненты, кг':row.parts,'Пыль, кг':row.dust})),
+    status: (state.line ? [state.line] : [null,...PRIMATEK_LINES]).flatMap(line => {
+      const intervals = line === null ? state.intervals : state.intervals.filter(row => row.line === line);
+      const total = intervals.reduce((sum,row) => sum + row.ms,0);
+      return statusesForChart.map(status => {
+        const ms = intervals.filter(row => row.status === status).reduce((sum,row) => sum + row.ms,0);
+        return {Линия:line ?? 'Цех',Статус:status,'Часы':ms/3600000,
+          'Доля, %':total ? ms/total*100 : null,'Доступность, %':availabilityPercent(intervals)};
+      });
+    }),
+    repairs: state.intervals.filter(row=>row.status==='РЕМОНТ').map(row => ({
+      Линия:row.line,Начало:dateText(row.opened),Причина:row.reason,'Часы в выбранном периоде':row.ms/3600000
+    }))
+  };
+  return tables;
+}
+
+function requestedAnalytics(kind) {
+  return kind === 'all' ? ['plan',analyticsState.line?'pace':'lines','status','repairs'] : [kind];
+}
+
+function analyticsCaption() {
+  const {line,range,supervisor} = analyticsState;
+  return (line ? 'Линия №'+line : 'Цех')+' · '+range.from+' — '+range.to+
+    (supervisor ? ' · '+supervisor : '');
+}
+
+function exportAnalytics(kind) {
+  if (typeof XLSX === 'undefined') {
+    showNotice('Excel недоступен. Попробуйте обновить страницу.','error');
+    return;
+  }
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book,XLSX.utils.aoa_to_sheet([['Аналитика',analyticsCaption()]]),'Период');
+  const tables = analyticsTables(analyticsState);
+  for (const key of requestedAnalytics(kind)) {
+    const sheet = tables[key].length ? XLSX.utils.json_to_sheet(tables[key]) : XLSX.utils.aoa_to_sheet([['Нет данных']]);
+    XLSX.utils.book_append_sheet(book,sheet,analyticsTitles[key]);
+  }
+  const {line,range} = analyticsState;
+  XLSX.writeFile(book,'Пролетарий-'+(line?'линия-'+line:'цех')+'-'+range.from+'-'+range.to+'.xlsx');
+}
+
+function printAnalytics(kind) {
+  const tables = analyticsTables(analyticsState);
+  const keys = requestedAnalytics(kind);
+  showPanel('Аналитика · '+analyticsCaption(),'<div class="board-stack">'+keys.map(key =>
+    '<section><h3>'+analyticsTitles[key]+'</h3><div data-print-chart="'+key+'"></div></section>').join('')+
+    '<div class="board-actions"><button onclick="window.print()">Печать / PDF</button><button onclick="backToAnalytics()">К аналитике</button></div></div>');
+  for (const key of keys) {
+    const target = dashboardPanel.querySelector('[data-print-chart="'+key+'"]');
+    if (key !== 'repairs') {
+      renderChart(key,target,true);
+      continue;
+    }
+    const rows = tables[key];
+    target.innerHTML = rows.length ? '<table><thead><tr>'+Object.keys(rows[0]).map(label=>'<th>'+escapeHtml(label)+'</th>').join('')+
+      '</tr></thead><tbody>'+rows.map(row=>'<tr>'+Object.values(row).map(value=>'<td>'+
+        escapeHtml(typeof value==='number'?value.toLocaleString('ru-RU',{maximumFractionDigits:2}):value)+'</td>').join('')+
+        '</tr>').join('')+'</tbody></table>' : '<p>Ремонтов за период нет.</p>';
+  }
+  window.print();
+}
+
 function expandChart(kind) {
   const titles={plan:'План и факт',pace:'Темп линии',lines:'Выпуск по линиям',status:'Время по статусам'};
   showPanel(titles[kind]+(analyticsState.line?' · линия №'+analyticsState.line:' · цех'),
-    '<div class="board-stack"><div id="expandedChart"></div><button onclick="backToAnalytics()">К аналитике</button></div>');
+    '<div class="board-stack">'+analyticsExportControls(kind)+'<div id="expandedChart"></div><button onclick="backToAnalytics()">К аналитике</button></div>');
   renderChart(kind,document.getElementById('expandedChart'),true);
 }
 
