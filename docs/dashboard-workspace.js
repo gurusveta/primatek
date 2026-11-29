@@ -50,6 +50,13 @@ async function readPages(query, sort) {
   }
 }
 
+function rangeDust(range, line) {
+  return readPages(() => client.from('operator_dust_shift_totals')
+    .select('shift_key,line_number,operator_session_id,dust_kg')
+    .gte('shift_key',range.from+'|ДЕНЬ').lte('shift_key',range.to+'|НОЧЬ')
+    .in('line_number',line ? [line] : PRIMATEK_LINES), 'operator_session_id');
+}
+
 function rangeReports(range, line) {
   return readPages(() => {
     const q = client.from('shift_reports').select('*').in('line_number',line ? [line] : PRIMATEK_LINES)
@@ -194,6 +201,7 @@ async function searchHistory() {
       Партия: row.batch_number || '', Событие: row.event_type, Статус: row.line_status || '',
       'Готовая краска (кг)': productionEvents.includes(row.event_type) ? shiftTotals([row]).paint : '',
       'Полукомпоненты (кг)': row.chips_kg || 0, 'Пыль (кг)': row.dust_kg || 0,
+      'Пыль по мешкам при сдаче смены (кг)': row.dust_bags_kg ?? '',
       Диапазоны: (indexed.get(row.id)||[]).map(item=>item.stage+' №'+item.start+'–'+item.end).join('; ')
     }));
     const labels = {PRODUCTION:'Промежуточный выпуск',PARTY_CLOSE:'Партия закрыта',SHIFT_CLOSE:'Смена сдана',STATUS_CHANGE:'Статус линии'};
@@ -268,17 +276,17 @@ async function openSupervisorAcceptance() {
   if (comment) note.textContent = previous.data.supervisor + ' передал: ' + comment;
 }
 
-function shiftTotals(rows) {
+function shiftTotals(rows, bags = []) {
   return rows.reduce((total,row) => {
     const components = Number(row.chips_kg)||0;
     total.paint += Math.max(0,(Number(row.total_good_kg)||0)-components);
     total.parts += components;
     total.dust += Number(row.dust_kg)||0;
     return total;
-  },{paint:0,parts:0,dust:0});
+  },{paint:0,parts:0,dust:bags.reduce((sum, row) => sum + Number(row.dust_kg), 0)});
 }
 
-function summarizeShift(rows, plans) {
+function summarizeShift(rows, plans, bags) {
   return PRIMATEK_LINES.map(line => {
     const events = rows.filter(row => Number(row.line_number) === line);
     const closed = events.filter(row => row.event_type === 'SHIFT_CLOSE');
@@ -288,7 +296,8 @@ function summarizeShift(rows, plans) {
     const pending = events.some(row => (row.operator_session_id || row.operator_name) &&
       !closedSessions.has(row.operator_session_id || row.operator_name));
     return {line, status:pending?'Ожидается сдача':closed.length?'Сдано':'Смена не принята', confirmed:Boolean(closed.length),
-      ...shiftTotals(confirmed),plan:Number(plans.find(row => Number(row.line_number)===line)?.plan_kg)||0,
+      ...shiftTotals(confirmed, bags.filter(row => Number(row.line_number) === line &&
+        closedSessions.has(row.operator_session_id))),plan:Number(plans.find(row => Number(row.line_number)===line)?.plan_kg)||0,
       operators:[...new Set(confirmed.map(row=>row.operator_name).filter(Boolean))],
       parties:[...new Set(confirmed.map(row=>row.batch_number).filter(Boolean))]};
   });
@@ -313,17 +322,18 @@ async function openSupervisorReport(key = currentKey(), edit = false, version = 
   try {
     const [date,shift] = key.split('|');
     const range = reportingRange(date,date);
-    const [records, plans, owner] = await Promise.all([
+    const [records, plans, owner, bags] = await Promise.all([
       rangeReports(range),
       client.from('shift_plans').select('*').eq('plan_date',date).eq('shift',shift),
-      client.from('supervisor_shift_reports').select('*').eq('shift_key',key).maybeSingle()
+      client.from('supervisor_shift_reports').select('*').eq('shift_key',key).maybeSingle(),
+      rangeDust(range)
     ]);
     if (request !== supervisorReportRequest || !dashboardDialog.open) return;
     if (plans.error || owner.error) throw plans.error || owner.error;
     const record = owner.data;
     const revisions = record?.revisions || [];
     const saved = version === null ? revisions.at(-1) : revisions[version];
-    const source = summarizeShift(records.filter(row => periodKeyForEvent(row) === key),plans.data);
+    const source = summarizeShift(records.filter(row => periodKeyForEvent(row) === key), plans.data, bags.filter(row => row.shift_key === key));
     const snapshot = saved && !edit ? saved.lines : source.map(line => {
       const prior = saved?.lines.find(item => item.line === line.line);
       return prior?.correction ? {...line,...Object.fromEntries(reportColumns.map(([field])=>[field,prior[field]])),correction:prior.correction} : line;
@@ -471,7 +481,7 @@ async function loadAnalytics(line) {
   try {
     const range = reportingRange(analyticsRoot.querySelector('#analyticsFrom').value,analyticsRoot.querySelector('#analyticsTo').value);
     const supervisor = analyticsRoot.querySelector('#analyticsSupervisor')?.value;
-    const [rows,plans,owners,pace,seeds] = await Promise.all([
+    const [rows,plans,owners,pace,seeds,bags] = await Promise.all([
       rangeReports(range,line),
       readPages(()=>client.from('shift_plans').select('*').gte('plan_date',range.from).lte('plan_date',range.to),'plan_date'),
       !line ? readPages(()=>client.from('supervisor_shift_reports').select('shift_key,supervisor')
@@ -484,7 +494,8 @@ async function loadAnalytics(line) {
           .order('created_at',{ascending:false}).order('id',{ascending:false}).limit(1).maybeSingle();
         if(error) throw error;
         return data;
-      }))
+      })),
+      rangeDust(range,line)
     ]);
     if (request !== analyticsRequest || !output.isConnected) return;
     const ownerByShift = new Map((owners || []).map(row => [row.shift_key,row.supervisor]));
@@ -540,7 +551,8 @@ async function loadAnalytics(line) {
       return ms>0 ? [{...interval,ms}] : [];
     })) : intervals;
     analyticsState={line,range,supervisor,points,bySupervisor,intervals:scoped,pace:pace.sort((a,b)=>Date.parse(a.measured_at)-Date.parse(b.measured_at)),
-      lines:PRIMATEK_LINES.map(number=>({line:number,...shiftTotals(produced.filter(row=>Number(row.line_number)===number))}))};
+      lines:PRIMATEK_LINES.map(number=>({line:number,...shiftTotals(produced.filter(row=>Number(row.line_number)===number),
+        bags.filter(row=>Number(row.line_number)===number && (!keys || keys.has(row.shift_key))))}))};
     const plan=points.reduce((sum,p)=>sum+p.plan,0), fact=points.reduce((sum,p)=>sum+p.paint,0);
     const last=analyticsState.pace.at(-1);
     output.innerHTML=analyticsExportControls()+'<div class="analytics-grid">'+

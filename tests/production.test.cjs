@@ -42,6 +42,12 @@ before(async () => {
       ('${firstBatch}', 6, 'open', 'box', 359), ('${deniedBatch}', 7, 'open', 'box', 359), ('${thirdBatch}', 8, 'open', 'box', 359);
   `);
   await db.exec(readFileSync('supabase/migrations/20261127162603_persist_operator_shift_operations.sql', 'utf8'));
+  await db.exec("insert into shift_reports (line_number, event_type, dust_kg) values (6, 'SHIFT_CLOSE', 131.88)");
+  await db.exec(readFileSync('supabase/migrations/20261129183959_operator_dust_bags.sql', 'utf8'));
+  const historical = await db.query('select dust_kg, dust_bags_kg from shift_reports');
+  assert.equal(Number(historical.rows[0].dust_kg), 131.88);
+  assert.equal(historical.rows[0].dust_bags_kg, null);
+  await db.exec('delete from shift_reports');
   await db.exec('set role anon');
 });
 after(() => db?.close());
@@ -92,4 +98,39 @@ test('pack closure is independent and respects existing row policies', async () 
   assert.equal((await db.query('select status from batches where id = $1', [thirdBatch])).rows[0].status, 'closed');
   await record(randomUUID(), { ...report, batch_id: null, event_type: 'SHIFT_CLOSE' }, null, null);
   assert.equal((await db.query('select id from shift_reports where operator_session_id = $1', [session])).rows.length, 2);
+});
+
+test('dust retries and stale edits preserve one corrected bag and a single shift snapshot', async () => {
+  const session = randomUUID();
+  const bag = {
+    id: randomUUID(), mutation_id: randomUUID(), revision: 1, weight_grams: 100280,
+    weighed_at: '2026-11-29T14:40:00+03:00', shift_key: '2026-11-29|ДЕНЬ',
+    operator_session_id: session, line_number: 6, batch_id: firstBatch
+  };
+  const saveBag = row => db.query('select public.save_operator_dust_bag($1) as bag', [row]);
+  await saveBag(bag);
+  await saveBag(bag);
+  await saveBag({ ...bag, id: randomUUID(), mutation_id: randomUUID(), weight_grams: 31600 });
+  const correction = { ...bag, revision: 2, mutation_id: randomUUID(), weight_grams: 99000 };
+  await saveBag(correction);
+  await saveBag(correction);
+  const replay = await saveBag(bag);
+  assert.equal(replay.rows[0].bag.weight_grams, 99000);
+  await assert.rejects(saveBag({ ...correction, line_number: 8 }), {
+    message: 'primatek_dust_bag_identity_conflict'
+  });
+  await assert.rejects(db.query('delete from operator_dust_bags where id = $1', [bag.id]), { code: '42501' });
+  assert.equal((await db.query('select count(*)::int as bags from operator_dust_bags')).rows[0].bags, 2);
+  assert.equal(Number((await db.query('select dust_kg from operator_dust_shift_totals')).rows[0].dust_kg), 130.6);
+  assert.equal(Number((await db.query('select dust_kg from operator_dust_batch_totals')).rows[0].dust_kg), 130.6);
+
+  const report = { ...baseReport, batch_id: null, event_type: 'SHIFT_CLOSE', dust_kg: 0,
+    shift_key: bag.shift_key, operator_session_id: session };
+  const operation = randomUUID();
+  await record(operation, report, null, null);
+  await record(operation, report, null, null);
+  const { rows } = await db.query('select dust_kg, dust_bags_kg from shift_reports where operator_session_id = $1', [session]);
+  assert.equal(rows.length, 1);
+  assert.equal(Number(rows[0].dust_kg), 0);
+  assert.equal(Number(rows[0].dust_bags_kg), 130.6);
 });

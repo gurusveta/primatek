@@ -3,7 +3,7 @@ const { readFileSync } = require('node:fs');
 const { createServer } = require('node:http');
 const { randomUUID } = require('node:crypto');
 const { after, before, test } = require('node:test');
-const { chromium } = require('playwright-core');
+const { chromium, webkit } = require('playwright-core');
 
 const sdkURL = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2';
 const cssURL = 'https://cdn.tailwindcss.com';
@@ -21,21 +21,28 @@ const mockSDK = `
     eq(key, value) { this.filters[key] = value; return this; }
     is(key, value) { return this.eq(key, value); }
     in(key, values) { this.filters[key] = values; return this; }
+    gte(key, value) { (this.bounds ||= []).push([key, 'gte', value]); return this; }
+    lte(key, value) { (this.bounds ||= []).push([key, 'lte', value]); return this; }
     order() { return this; }
+    abortSignal() { return this; }
     limit() { return this; }
-    range() { return this; }
+    range(start, end) { this.window = [start, end + 1]; return this; }
     single() { this.one = true; return this; }
     maybeSingle() { return this.single(); }
     insert(rows) { this.rows = rows; return this; }
     update(row) { this.updateRow = row; return this; }
     then(resolve, reject) {
       return request(this.rows ? 'insert' : this.updateRow ? 'update' : 'select',
-        this.table, { filters: this.filters, rows: this.rows, update: this.updateRow, one: this.one }).then(resolve, reject);
+        this.table, { filters: this.filters, rows: this.rows, update: this.updateRow, one: this.one, bounds: this.bounds, window: this.window }).then(resolve, reject);
     }
   }
   window.supabase = { createClient: () => ({
     from: table => new Query(table),
-    rpc: (name, args) => request('rpc', name, args),
+    rpc: (name, args) => {
+      const result = request('rpc', name, args);
+      result.abortSignal = () => result;
+      return result;
+    },
     channel() { return { on() { return this; }, subscribe() { return this; } }; }
   }) };
 `;
@@ -53,7 +60,7 @@ function fixture(pack = 'box') {
       last_unit: pack === 'box' ? 359 : 0, last_comp1: pack === 'mix' ? 3 : 0,
       last_comp2: pack === 'mix' ? 5 : 0, last_finished: pack === 'mix' ? 2 : 0
     },
-    reports: [], requests: [], applied: new Set(), loseResponse: false
+    reports: [], dustBags: new Map(), requests: [], applied: new Set(), loseResponse: false
   };
 }
 
@@ -80,10 +87,28 @@ function handleRequest({ method, table, args }) {
     Object.assign(database.batch, args.update);
     return {};
   }
+  if (method === 'rpc' && table === 'save_operator_dust_bag') {
+    const row = args.p_bag;
+    const old = database.dustBags.get(row.id);
+    if (!old || row.revision > old.revision || (row.revision === old.revision && row.mutation_id > old.mutation_id)) {
+      database.dustBags.set(row.id, row);
+    }
+    if (database.loseDustResponse) {
+      database.loseDustResponse = false;
+      return { error: { message: 'simulated lost dust response' } };
+    }
+    return { data: database.dustBags.get(row.id) };
+  }
   if (method === 'rpc') {
     const { p_operation_id: id, p_report: report, p_update: update } = args;
     if (!database.applied.has(id)) {
       database.applied.add(id);
+      if (report.event_type === 'SHIFT_CLOSE') {
+        report.dust_bags_kg = [...database.dustBags.values()]
+          .filter(bag => bag.operator_session_id === report.operator_session_id)
+          .reduce((sum, bag) => sum + bag.weight_grams, 0) / 1000;
+      }
+      report.created_at = new Date().toISOString();
       database.reports.unshift(report);
       if (update) Object.assign(database.batch, update);
       if (database.loseResponse) {
@@ -94,12 +119,24 @@ function handleRequest({ method, table, args }) {
     return {};
   }
   if (table === 'batches' && database.failBatchRead) return { error: { message: 'connection unavailable' } };
+  const bags = [...database.dustBags.values()];
+  const dustTotals = new Map();
+  for (const bag of bags) {
+    const key = bag.operator_session_id;
+    const total = dustTotals.get(key) || { ...bag, dust_kg: 0 };
+    total.dust_kg += bag.weight_grams / 1000;
+    dustTotals.set(key, total);
+  }
   const rows = {
+    operator_dust_bags: bags, operator_dust_shift_totals: [...dustTotals.values()],
+    operator_dust_batch_totals: [], line_pace_measurements: [], supervisor_shift_reports: [],
     batches: [database.batch], shift_reports: database.reports,
     shift_plans: database.plans || []
   }[table];
-  const selected = rows.filter(row => Object.entries(args.filters)
-    .every(([key, value]) => Array.isArray(value) ? value.includes(row[key]) : row[key] === value));
+  let selected = rows.filter(row => Object.entries(args.filters)
+    .every(([key, value]) => Array.isArray(value) ? value.includes(row[key]) : row[key] === value) &&
+    (args.bounds || []).every(([key, op, value]) => op === 'gte' ? row[key] >= value : row[key] <= value));
+  if (args.window) selected = selected.slice(...args.window);
   return { data: args.one ? selected[0] || null : selected };
 }
 
@@ -114,7 +151,7 @@ before(async () => {
     } else if (pathname === '/mock-sdk.js' || pathname === '/mock-css.js') {
       response.setHeader('content-type', 'text/javascript');
       response.end(pathname === '/mock-sdk.js' ? mockSDK : '');
-    } else if (['/', '/index.html', '/sw.js', '/docs/', '/docs/index.html', '/docs/sw.js', '/docs/dashboard.html'].includes(pathname)) {
+    } else if (['/', '/index.html', '/sw.js', '/docs/', '/docs/index.html', '/docs/sw.js', '/docs/dust.js', '/docs/dashboard-workspace.js', '/docs/dashboard.html', '/dashboard.html'].includes(pathname)) {
       const file = pathname.endsWith('/') ? pathname + 'index.html' : pathname;
       response.setHeader('content-type', file.endsWith('.html') ? 'text/html; charset=utf-8' : 'text/javascript');
       const origin = 'http://' + request.headers.host;
@@ -132,7 +169,7 @@ before(async () => {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   url = 'http://127.0.0.1:' + server.address().port;
-  browser = await chromium.launch({
+  browser = process.env.PRIMATEK_TEST_WEBKIT ? await webkit.launch({ executablePath: webkit.executablePath() }) : await chromium.launch({
     executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium',
     args: ['--no-sandbox']
   });
@@ -209,7 +246,7 @@ test('early night handover survives offline cold reload at 23:41 and keeps box, 
   await context.setOffline(true);
   await page.reload({ waitUntil: 'load' });
   assert.equal(await page.locator('#boxUnitInput').inputValue(), '362');
-  assert.equal(await page.locator('#badgeDust').innerText(), '3.5 кг');
+  assert.equal(await page.locator('#badgeDust').innerText(), '3,5 кг');
   assert.equal(await page.locator('#badgeDefect').innerText(), '20 кг');
   assert.equal((await localState(page)).shiftKey, key);
   assert.equal(await page.locator('#handoverSection').evaluate(node => node.classList.contains('hidden')), true);
@@ -222,7 +259,9 @@ test('early night handover survives offline cold reload at 23:41 and keeps box, 
   assert.equal(database.reports[0].shift_key, key);
   assert.equal(database.reports[0].delta_boxes_kg, 60);
   assert.equal(database.reports[0].total_good_kg, 40);
-  assert.equal(database.reports[0].dust_kg, 3.5);
+  assert.equal(database.reports[0].dust_kg, 0);
+  assert.equal(await page.locator('#badgeDust').innerText(), '3,5 кг');
+  assert.equal([...database.dustBags.values()][0].weight_grams, 3500);
   assert.equal(database.batch.last_unit, 362);
   const state = await localState(page);
   assert.deepEqual(state.dust, []);
@@ -272,7 +311,7 @@ test('legacy session keeps its original key across the boundary and SHIFT_CLOSE 
   };
   const { page } = await openApp(t, '2026-11-27T23:41:00+03:00', { legacy });
   assert.equal((await localState(page)).shiftAccepted, true);
-  assert.equal(await page.locator('#badgeDust').innerText(), '2.0 кг');
+  assert.equal(await page.locator('#badgeDust').innerText(), '2,0 кг');
   await page.locator('#boxUnitInput').fill('361');
 
   database.loseResponse = true;
@@ -280,7 +319,9 @@ test('legacy session keeps its original key across the boundary and SHIFT_CLOSE 
   const awaiting = await localState(page);
   assert.equal(awaiting.shiftAccepted, true);
   assert.equal(awaiting.pendingProduction.report.shift_key, legacy.shiftKey);
-  assert.deepEqual(awaiting.dust, [2]);
+  assert.deepEqual(awaiting.dust, []);
+  assert.equal([...database.dustBags.values()][0].weight_grams, 2000);
+  assert.equal(database.reports[0].dust_bags_kg, 2);
 
   await page.reload();
   await page.waitForFunction(key => !JSON.parse(localStorage.getItem(key)).shiftAccepted, stateKey);
@@ -289,7 +330,7 @@ test('legacy session keeps its original key across the boundary and SHIFT_CLOSE 
   assert.equal(database.reports[0].shift_key, legacy.shiftKey);
   assert.equal(database.batch.status, 'open');
   assert.equal(database.batch.last_unit, 361);
-  const ids = database.requests.filter(request => request.method === 'rpc').map(request => request.args.p_operation_id);
+  const ids = database.requests.filter(request => request.table === 'record_operator_production').map(request => request.args.p_operation_id);
   assert.deepEqual(ids, [awaiting.pendingProduction.id, awaiting.pendingProduction.id]);
 });
 
@@ -305,7 +346,7 @@ test('when another device replaces the party, the previous draft is kept apart f
   await page.evaluate(() => refreshWorkSession());
   const state = await localState(page);
   assert.equal(state.detachedDrafts[0].numbers.unit, 362);
-  assert.deepEqual(state.detachedDrafts[0].dust, [3]);
+  assert.equal(await page.locator('#badgeDust').innerText(), '3,0 кг');
   assert.equal(await page.locator('#boxUnitInput').inputValue(), '1');
   await page.locator('#boxUnitInput').fill('2');
   await page.evaluate(() => sendCheckpoint());
@@ -406,7 +447,9 @@ test('operator sees shift totals and counters, dashboard sees contributors to th
   assert.equal(await page.locator('#statMoney').innerText(), '40 ₽');
   assert.equal(await page.locator('#linePlanFact').innerText(), '140 кг');
   await page.goto(url + '/docs/dashboard.html');
-  await page.getByRole('button', { name: 'Вклад операторов' }).click();
+  const line = page.locator('[data-line="6"]');
+  await line.getByText('Подробности партии').click();
+  await line.getByRole('button', { name: 'Вклад операторов' }).click();
   const list = page.locator('#batchContributionList');
   await list.getByText('ТЕСТ ОПЕРАТОР · годное: 40 кг · 1 п/ф: 40 кг', { exact: false }).waitFor();
   assert.match(await list.innerText(), /ДРУГОЙ ОПЕРАТОР · годное: 60 кг/);
@@ -435,7 +478,7 @@ test('updating in the existing mobile browser profile preserves an accepted shif
   assert.equal(await page.locator('#operatorName').inputValue(), 'ТЕСТ');
   assert.equal(await page.locator('#pinGate').evaluate(node => node.classList.contains('hidden')), true);
   assert.equal(await page.locator('#languageSelect').inputValue(), 'uz');
-  assert.equal(await page.locator('#badgeDust').innerText(), '2.0 кг');
+  assert.equal(await page.locator('#badgeDust').innerText(), '2.0 kg');
   assert.equal(await page.locator('#badgeDefect').innerText(), '20 кг');
   assert.equal(await page.locator('#boxUnitInput').inputValue(), previousOperatorFile ? '359' : '362');
 });
@@ -476,6 +519,8 @@ test('repair reasons stay distinct in RU, UZ, TJ, on dashboard and in export wit
 
   await page.goto(url + '/docs/dashboard.html');
   await page.getByText(rupture, { exact: true }).waitFor();
+  await page.goto(url + '/dashboard.html');
+  await page.waitForFunction(() => rawReports.some(row => row.repair_reason === 'Разрыв сита'));
   const exported = await page.evaluate(() => {
     let rows;
     window.XLSX = {
@@ -486,4 +531,77 @@ test('repair reasons stay distinct in RU, UZ, TJ, on dashboard and in export wit
     return rows.map(row => row['Причина ремонта']);
   });
   assert.deepEqual(exported, [rupture, planned, historical]);
+});
+
+test('dust bags survive lock/resume, offline restart, checkpoint, party changes and handover', async t => {
+  const { page, context } = await openApp(t, '2026-11-29T17:00:00+03:00', { mobile: true });
+  const key = '2026-11-29|ДЕНЬ';
+  await accept(page, key);
+  const session = (await localState(page)).sessionId;
+  await page.evaluate(() => navigator.serviceWorker.ready.then(() => true));
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+
+  await page.evaluate(() => openModal('modalDust'));
+  await page.locator('#dustInput').fill('18,125');
+  await page.getByRole('button', { name: 'Добавить мешок' }).click();
+  await page.waitForFunction(() => !shiftDustBags().some(row => row.pending));
+
+  await context.setOffline(true);
+  await page.locator('#dustInput').fill('12.75');
+  await page.getByRole('button', { name: 'Добавить мешок' }).click();
+  await page.getByRole('button', { name: 'Исправить' }).first().click();
+  await page.locator('#dustList form input').fill('18,25');
+  await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
+  assert.equal(await page.locator('#dustCount').textContent(), '2');
+  assert.equal(await page.locator('#dustTotal').textContent(), '31,0 кг');
+
+  await page.close();
+  const resumed = await context.newPage();
+  await resumed.clock.install({ time: new Date('2026-11-29T17:20:00+03:00') });
+  await resumed.goto(url + '/docs/');
+  assert.equal(await resumed.locator('#badgeDust').innerText(), '31,0 кг');
+  assert.equal(await resumed.locator('#dustCount').textContent(), '2');
+  assert.equal(await resumed.locator('#dustList > div').count(), 2);
+  database.loseDustResponse = true;
+  await context.setOffline(false);
+  // Exercise the resume hook used after mobile backgrounding.
+  await resumed.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await resumed.evaluate(() => syncDust());
+  await resumed.evaluate(() => syncDust());
+  await resumed.waitForFunction(() => !shiftDustBags().some(row => row.pending));
+  assert.equal(database.dustBags.size, 2);
+  assert.deepEqual([...database.dustBags.values()].map(row => row.weight_grams).sort(), [12750, 18250]);
+  assert.ok([...database.dustBags.values()].every(row => row.operator_session_id === session && row.shift_key === key));
+
+  await resumed.waitForFunction(() => batchVerified && !refreshingWork);
+  await resumed.locator('#boxUnitInput').fill('360');
+  await resumed.evaluate(() => sendCheckpoint());
+  await resumed.evaluate(() => setLineStatus('ЧИСТКА'));
+  await resumed.evaluate(() => openClosePartyModal());
+  await resumed.evaluate(() => closeBatch());
+  await resumed.evaluate(() => {
+    openNewBatchModal();
+    document.getElementById('newBatchNum').value = 'SECOND';
+    document.getElementById('newProductCode').value = 'TEST';
+    document.getElementById('newRal').value = '9005';
+  });
+  await resumed.evaluate(() => confirmOpenBatch());
+  assert.equal(await resumed.locator('#badgeDust').innerText(), '31,0 кг');
+
+  await resumed.evaluate(() => openSummary());
+  assert.equal(await resumed.locator('#summaryDustTotal').innerText(), '31,0 кг');
+  await resumed.evaluate(() => submitFinalShift());
+  const close = database.reports.find(row => row.event_type === 'SHIFT_CLOSE');
+  assert.equal(close.dust_bags_kg, 31);
+  assert.equal(close.dust_kg, 0);
+  await resumed.locator('#handoverSection').waitFor();
+  await accept(resumed, key);
+  assert.notEqual((await localState(resumed)).sessionId, session);
+  assert.equal(await resumed.locator('#badgeDust').innerText(), '0,0 кг');
+  assert.equal(database.dustBags.size, 2);
+
+  const board = await context.newPage();
+  await board.clock.install({ time: new Date('2026-11-29T17:20:00+03:00') });
+  await board.goto(url + '/docs/dashboard.html');
+  await board.locator('[data-line="6"]').getByText('Пыль за смену: 31 кг').waitFor();
 });

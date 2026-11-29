@@ -352,10 +352,7 @@
       <label class="text-[10px] font-bold text-[#8fa0c2] uppercase block mb-1">Вес последней коробки (если не 20 кг)</label>
       <input type="number" id="closeLastBoxWeight" placeholder="20" class="w-full bg-[#080d1a] border border-[#29385c] rounded-xl px-3 py-2 text-sm text-white font-bold outline-none">
     </div>
-    <div>
-      <label class="text-[10px] font-bold text-[#8fa0c2] uppercase block mb-1">Пыль при закрытии, кг (необязательно)</label>
-      <input type="number" id="closeDust" placeholder="0" class="w-full bg-[#080d1a] border border-[#29385c] rounded-xl px-3 py-2 text-sm text-white font-bold outline-none">
-    </div>
+    <button type="button" onclick="openModal('modalDust')" class="w-full py-2.5 bg-[#1c2742] text-[#cbd5e1] font-bold rounded-xl text-xs btn-press">Сброс пыли</button>
     
     <button id="btnCloseBatch" onclick="closeBatch()" class="w-full py-3 bg-[#ef4444] text-white font-bold rounded-xl text-xs uppercase btn-press">Подтвердить закрытие</button>
     <button onclick="closeModal('modalCloseBatch')" class="w-full py-2.5 bg-[#1c2742] text-[#cbd5e1] font-bold rounded-xl text-xs btn-press">Отмена</button>
@@ -380,7 +377,13 @@
 <div id="modalDust" class="modal-overlay">
   <div class="bg-[#131c31] border border-[#2d3e66] rounded-2xl p-5 w-full max-w-sm space-y-4">
     <h3 class="text-base font-black text-[#38bdf8]">Сброс пыли</h3>
-    <input type="number" id="dustInput" placeholder="Вес мешка (кг)" class="w-full bg-[#080d1a] border border-[#29385c] rounded-xl p-2 text-white font-bold outline-none">
+    <div class="text-xs text-[#cbd5e1] space-y-1">
+      <div class="flex justify-between"><span>Пыль за смену</span><b id="dustTotal"></b></div>
+      <div class="flex justify-between"><span>Взвешено мешков</span><b id="dustCount"></b></div>
+    </div>
+    <p id="dustPending" role="status" class="hidden text-xs text-[#fbbf24]">Мешки ожидают синхронизации.</p>
+    <label for="dustInput" class="sr-only">Вес мешка (кг)</label>
+    <input type="text" inputmode="decimal" autocomplete="off" id="dustInput" placeholder="Вес мешка (кг)" class="w-full bg-[#080d1a] border border-[#29385c] rounded-xl p-2 text-white font-bold outline-none">
     <button onclick="addDust()" class="w-full py-3 bg-[#0284c7] text-white font-bold rounded-xl text-xs uppercase btn-press">Добавить мешок</button>
     <div id="dustList" class="space-y-1 max-h-32 overflow-y-auto text-xs"></div>
     <button onclick="closeModal('modalDust')" class="w-full py-2.5 bg-[#1c2742] text-[#cbd5e1] font-bold rounded-xl text-xs btn-press">Готово</button>
@@ -420,6 +423,7 @@
   </div>
 </div>
 
+<script src="./dust.js"></script>
 <script>
 const SUPABASE_URL = "https://oqhrzruxubqthqyxmdcg.supabase.co";
 const SUPABASE_KEY = "sb_publishable_m5YmzYjW1BpotrbaRpCdgA__kYvilf3";
@@ -567,12 +571,14 @@ window.onload = async () => {
     await refreshBatch();
   } else {
     batch = local.cachedBatch || null;
+    importLegacyDust();
     sentSnapshot = batch ? snapshotOf(batch) : null;
     myDeltaKg = Number(local.confirmedKg) || 0;
     document.getElementById('operatorName').value = local.operator;
     enterWorkMode();
     await refreshWorkSession();
   }
+  startDustSync();
   window.addEventListener('online', refreshWorkSession);
   window.addEventListener('pageshow', event => { if (event.persisted) refreshWorkSession(); });
   document.addEventListener('visibilitychange', () => {
@@ -815,6 +821,7 @@ async function acceptHandover() {
     local.repairReason = local.handoverStatus === 'РЕМОНТ' ? document.getElementById('handoverRepairReason').value : '';
     local.shiftKey = si.key;
     local.sessionId = crypto.randomUUID();
+    delete local.dustLegacySession;
     local.shiftStartISO = si.start.toISOString();
     local.productionStarts = batch ? (enteredStarts || null) : null;
 
@@ -879,7 +886,7 @@ async function restoreMySession() {
       let query = client.from('shift_reports').select('*')
         .eq('line_number', local.line).eq('operator_name', local.operator)
         .eq('shift_key', local.shiftKey);
-      if (local.sessionId) query = query.eq('operator_session_id', local.sessionId);
+      if (local.sessionId && !local.dustLegacySession) query = query.eq('operator_session_id', local.sessionId);
       const { data, error } = await query.order('created_at', { ascending: false })
         .order('id', { ascending: false }).range(offset, offset + pageSize - 1);
       if (error) throw error;
@@ -1023,7 +1030,10 @@ async function insertStatusEvent(status, reason) {
   }
 }
 
-function openModal(id){ document.getElementById(id).classList.add('open'); }
+function openModal(id){
+  document.getElementById(id).classList.add('open');
+  if (id === 'modalDust') { renderDust(); void syncDust(); }
+}
 function closeModal(id){ document.getElementById(id).classList.remove('open'); }
 
 // ===== Открытие партии =====
@@ -1296,8 +1306,10 @@ async function pushDelta(eventType, closeOpts = null) {
   }
   const si = getReportPeriod();
   const defectKg = local.defects.reduce((s,d)=>s+d.kg,0);
-  const extraDust = eventType === 'SHIFT_CLOSE' ? closeDraftValue('closeDust') : closeOpts?.extraDust;
-  const dustKg = local.dust.reduce((sum, kg) => sum + kg, 0) + Math.max(0, extraDust || 0);
+  if (eventType === 'SHIFT_CLOSE' && !await confirmShiftDust()) {
+    showNotice('Не удалось синхронизировать мешки. Проверьте соединение.', 'warning');
+    return false;
+  }
 
   // целевые номера: из полей ввода (или из модалки закрытия)
   let target = batch ? snapshotOf(batch) : {last_unit:0,last_comp1:0,last_comp2:0,last_finished:0};
@@ -1348,7 +1360,7 @@ async function pushDelta(eventType, closeOpts = null) {
     total_good_kg: goodDelta,
     chips_kg: dComp1+dComp2,
     defect_kg: defectKg, defect_boxes: local.defects.reduce((s,d)=>s+d.count,0),
-    dust_kg: dustKg, plan_kg: local.planKey === si.key && local.planLine === local.line && local.planKg > 0 ? local.planKg : null
+    dust_kg: 0, plan_kg: local.planKey === si.key && local.planLine === local.line && local.planKg > 0 ? local.planKg : null
   };
 
   const update = batch ? (batch.package_type === 'mix'
@@ -1357,7 +1369,7 @@ async function pushDelta(eventType, closeOpts = null) {
   if (eventType === 'PARTY_CLOSE') {
     Object.assign(update, {
       status: 'closed', closed_by: local.operator, closed_at: new Date().toISOString(),
-      last_box_weight: closeOpts?.lastWeight || 20, dust_kg: dustKg
+      last_box_weight: closeOpts?.lastWeight || 20, dust_kg: 0
     });
   }
   local.pendingProduction = {
@@ -1415,6 +1427,7 @@ async function resolvePendingProduction() {
     });
   }
   saveLocal();
+  importLegacyDust();
   renderDefects();
   renderDust();
   if (event === 'SHIFT_CLOSE') {
@@ -1547,7 +1560,7 @@ async function sendPaceMeasurement() {
 async function sendCheckpoint(silent = false) {
   if (busy || refreshingWork) return;
   if (!batch && !local.pendingProduction) { showNotice('Сначала откройте партию!'); return; }
-  if (!local.pendingProduction && pendingKg() === 0 && local.defects.length === 0 && local.dust.length === 0) {
+  if (!local.pendingProduction && pendingKg() === 0 && local.defects.length === 0) {
     if (!silent) showNotice('Нет новых данных для отправки'); return;
   }
   busy = true;
@@ -1578,10 +1591,9 @@ function openClosePartyModal() {
     document.getElementById('closeUnitTo').value = Math.max(batch.last_unit||0, getCurrentInputValue());
   }
   document.getElementById('closeLastBoxWeight').value = '';
-  document.getElementById('closeDust').value = '';
   const draft = local.closeDrafts?.[batch.id] || {};
   const fields = isMix ? ['closeComp1', 'closeComp2', 'closeFinished'] : ['closeUnitTo'];
-  for (const id of [...fields, 'closeLastBoxWeight', 'closeDust']) {
+  for (const id of [...fields, 'closeLastBoxWeight']) {
     const input = document.getElementById(id);
     if (id in draft) input.value = draft[id];
     input.oninput = () => {
@@ -1642,12 +1654,11 @@ async function closeBatch() {
   }
   const lw = parseFloat(document.getElementById('closeLastBoxWeight').value)||20;
   if (lw<=0||lw>20) { showNotice('Вес последней коробки: от 0 до 20 кг'); return; }
-  const extraDust = parseFloat(document.getElementById('closeDust').value)||0;
 
   busy = true;
   const btn = document.getElementById('btnCloseBatch'); btn.innerText='Закрытие...';
   try {
-    await pushDelta('PARTY_CLOSE', { target: t, lastWeight: lw, extraDust });
+    await pushDelta('PARTY_CLOSE', { target: t, lastWeight: lw });
   } finally { busy = false; btn.innerText='Подтвердить закрытие'; }
 }
 
@@ -1674,41 +1685,18 @@ function removeDefect(i){
   saveLocal(); renderDefects(); calculateProduction();
 }
 
-function addDust() {
-  if (local.pendingProduction) return;
-  const v = parseFloat(document.getElementById('dustInput').value);
-  if (v && v > 0) {
-    local.adjustmentsBatchId ??= batch?.id ?? null;
-    local.dust.push(v);
-    document.getElementById('dustInput').value = '';
-    saveLocal(); renderDust();
-  }
-}
-function renderDust() {
-  document.getElementById('badgeDust').innerText = local.dust.reduce((s,d)=>s+d,0).toFixed(1)+' кг';
-  document.getElementById('dustList').innerHTML = local.dust.map((d,i)=>
-    `<div class="flex justify-between text-[#94a3b8]"><span>Мешок #${i+1}: ${d} кг</span><span class="cursor-pointer font-bold" onclick="removeDust(${i})">✕</span></div>`).join('');
-}
-function removeDust(i){
-  if (local.pendingProduction) return;
-  local.dust.splice(i, 1);
-  if (!local.defects.length && !local.dust.length) local.adjustmentsBatchId = null;
-  saveLocal(); renderDust();
-}
-
 // ===== Сдача смены =====
 function openSummary() {
   const si = getReportPeriod();
   const goodKg = myKgForDisplay(true);
   const earned = goodKg * EARNING_RATE;
-  const dustKg = local.dust.reduce((sum, kg) => sum + kg, 0) + Math.max(0, closeDraftValue('closeDust'));
   document.getElementById('summaryRows').innerHTML = `
     <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Линия / Смена:</span><b>№${local.line} (${si.name})</b></div>
     <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Оператор:</span><b>${local.operator}</b></div>
     <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Партия:</span><b>${batch?batch.batch_number+' (останется открытой)':'нет открытой'}</b></div>
     <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Код продукта:</span><b>${batch?(batch.product_code||'—'):'—'}</b></div>
     <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Ваша выработка:</span><b class="text-[#34d399]">${goodKg} кг</b></div>
-    <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Пыль:</span><b>${dustKg.toFixed(1)} кг</b></div>
+    <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Пыль за смену</span><b id="summaryDustTotal">${formatDust(shiftDustGrams())}</b></div>
     <div class="flex justify-between py-1"><span class="text-gray-400">Стимулирующие выплаты:</span><b class="text-[#38bdf8]">${Math.round(earned)} ₽</b></div>`;
   openModal('modalSummary');
 }
@@ -1716,10 +1704,15 @@ function openSummary() {
 async function submitFinalShift() {
   if (busy || refreshingWork) return;
   busy = true;
+  closingShiftDust = true;
   const btn = document.getElementById('btnFinalShift'); btn.innerText='Отправка...';
   try {
     await pushDelta('SHIFT_CLOSE');
-  } finally { busy=false; btn.innerText='Подтвердить и сдать'; }
+  } finally {
+    busy = false;
+    closingShiftDust = false;
+    btn.innerText = 'Подтвердить и сдать';
+  }
 }
 
 // ===== Статистика =====
@@ -1838,6 +1831,15 @@ function startOperatorRealtime() {
    UI-only translation. Operational values stored in Supabase remain canonical Russian. */
 const PRIMATEK_I18N = {
   uz: {
+    "Пыль за смену":"Smenadagi jami chang",
+    "Взвешено мешков":"Tortilgan qoplar",
+    "Время взвешивания не записано":"Tortish vaqti yozilmagan",
+    "Исправить":"Tuzatish",
+    "Сохранить":"Saqlash",
+    "Мешки ожидают синхронизации.":"Qoplar sinxronlanishi kutilmoqda.",
+    "Не удалось сохранить мешок на устройстве.":"Qopni qurilmada saqlab bo‘lmadi.",
+    "Укажите положительный вес с точностью до 0,001 кг.":"0,001 kg aniqlikda musbat vazn kiriting.",
+    "Не удалось синхронизировать мешки. Проверьте соединение.":"Qoplar sinxronlanmadi. Internet aloqasini tekshiring.",
     "ЛИЧНАЯ ВЫРАБОТКА ЗА СМЕНУ":"SMENADAGI SHAXSIY ISHLAB CHIQARISH","ВЫПОЛНЕНИЕ ПЛАНА ЛИНИИ":"LINIYA REJASINING BAJARILISHI",
     "Данные ожидают подтверждения. Повторите предыдущую отправку.":"Ma’lumotlar tasdiqlanishini kutmoqda. Avvalgi yuborishni takrorlang.",
     "ДЕНЬ":"KUN","НОЧЬ":"TUN","Проверьте соединение.":"Internet aloqasini tekshiring.",
@@ -1887,6 +1889,15 @@ const PRIMATEK_I18N = {
     "Не удалось сохранить причину ремонта. Попробуйте ещё раз.":"Ta’mirlash sababini saqlab bo‘lmadi. Qayta urinib ko‘ring."
   },
   tg: {
+    "Пыль за смену":"Ғубори умумии баст",
+    "Взвешено мешков":"Халтаҳои баркашида",
+    "Время взвешивания не записано":"Вақти баркашидан сабт нашудааст",
+    "Исправить":"Ислоҳ кардан",
+    "Сохранить":"Сабт кардан",
+    "Мешки ожидают синхронизации.":"Халтаҳо мунтазири ҳамоҳангсозӣ ҳастанд.",
+    "Не удалось сохранить мешок на устройстве.":"Халтаро дар дастгоҳ сабт кардан муяссар нашуд.",
+    "Укажите положительный вес с точностью до 0,001 кг.":"Вазни мусбатро бо дақиқии 0,001 кг ворид кунед.",
+    "Не удалось синхронизировать мешки. Проверьте соединение.":"Халтаҳо ҳамоҳанг нашуданд. Пайвасти интернетро санҷед.",
     "ЛИЧНАЯ ВЫРАБОТКА ЗА СМЕНУ":"ИСТЕҲСОЛИ ШАХСӢ ДАР БАСТ","ВЫПОЛНЕНИЕ ПЛАНА ЛИНИИ":"ИҶРОИ НАҚШАИ ХАТ",
     "Данные ожидают подтверждения. Повторите предыдущую отправку.":"Маълумот дар интизори тасдиқ аст. Ирсоли пешинаро такрор кунед.",
     "ДЕНЬ":"РӮЗ","НОЧЬ":"ШАБ","Проверьте соединение.":"Пайвасти интернетро санҷед.",
@@ -1945,6 +1956,7 @@ function setPrimatekLanguage(lang) {
   if (!['ru','uz','tg'].includes(lang)) lang = 'ru';
   localStorage.setItem(PRIMATEK_LANG_KEY, lang);
   applyPrimatekLanguage();
+  renderDust();
   if (local.shiftAccepted) loadPlanFromCloud();
 }
 const PRIMATEK_TEXT_STATE = new WeakMap();

@@ -321,6 +321,8 @@
   const client = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
   let rawReports = [];
+  let currentDust = null;
+  let batchDust = new Map();
   let rawBatches = [];
   let allBatches = [];
   let rawPlans = [];
@@ -464,6 +466,7 @@ function getMascotAsset(message, kind) {
       
       if (planErr) throw planErr;
       rawPlans = plans || [];
+      await loadDashboardDust(today + '|' + shiftName);
 
       const genPlan = rawPlans.find(p => Number(p.line_number) === 0);
       totalGeneralPlanKg = genPlan ? Number(genPlan.plan_kg) : 0;
@@ -585,6 +588,30 @@ function getMascotAsset(message, kind) {
     return timestamp >= period.start.getTime() && timestamp < period.end.getTime();
   }
 
+  async function loadDashboardDust(key) {
+    const ids = allBatches.filter(batch => batch.status === 'closed').map(batch => batch.id);
+    const batchRequests = [];
+    for (let offset = 0; offset < ids.length; offset += 100) {
+      batchRequests.push(client.from('operator_dust_batch_totals').select('*')
+        .in('batch_id', ids.slice(offset, offset + 100)).abortSignal(AbortSignal.timeout(8000)));
+    }
+    try {
+      const [shift, ...batches] = await Promise.all([
+        client.from('operator_dust_shift_totals').select('*').eq('shift_key', key)
+          .in('line_number', PRIMATEK_LINES).abortSignal(AbortSignal.timeout(8000)),
+        ...batchRequests
+      ]);
+      const error = shift.error || batches.find(result => result.error)?.error;
+      if (error) throw error;
+      currentDust = {key, rows: shift.data};
+      batchDust = new Map(batches.flatMap(result => result.data).map(row => [row.batch_id, Number(row.dust_kg)]));
+    } catch (error) {
+      console.error('Не удалось загрузить данные о пыли:', error);
+      currentDust = null;
+      batchDust = null;
+    }
+  }
+
   function renderTopSummary() {
     const period = getCurrentShiftInfo();
     const shiftReports = rawReports.filter(report => inReportPeriod(report, period));
@@ -621,7 +648,12 @@ function getMascotAsset(message, kind) {
     document.getElementById('sumDefectKg').innerText = `${shiftDefectKg.toLocaleString('ru-RU')} кг`;
     document.getElementById('sumDefectBoxes').innerText = `${shiftDefectBoxes} коробок`;
     document.getElementById('sumChipsKg').innerText = `${shiftChipsKg.toLocaleString('ru-RU')} кг`;
-    document.getElementById('sumDustKg').innerText = `Пыль: ${shiftDustKg.toFixed(1)} кг`;
+    if (currentDust?.key === period.planDate + '|' + period.shiftName) {
+      shiftDustKg += currentDust.rows.reduce((sum, row) => sum + Number(row.dust_kg), 0);
+      document.getElementById('sumDustKg').innerText = 'Пыль: ' + shiftDustKg.toLocaleString('ru-RU') + ' кг';
+    } else {
+      document.getElementById('sumDustKg').innerText = 'Пыль: —';
+    }
   }
 
   function renderLiveLineCards() {
@@ -873,7 +905,7 @@ function getMascotAsset(message, kind) {
         <td>${b.package_type === 'mix' ? 'СМЕШЕНИЕ' : 'ПК'}</td>
         <td><b style="color:#34d399;font-size:14px;">${kg.toLocaleString('ru-RU')} кг</b><br>${batchContributionButton(b.id)}</td>
         <td style="color:#fbbf24;font-weight:700;">${chips.toLocaleString('ru-RU')} кг</td>
-        <td>—</td><td>${Number(b.dust_kg||0).toFixed(1)} кг</td>
+        <td>—</td><td>${batchDust ? (Number(b.dust_kg || 0) + (batchDust.get(b.id) || 0)).toLocaleString('ru-RU') + ' кг' : '—'}</td>
         <td>—</td><td>—</td><td>—</td>
       </tr>`;
     }).join('');
@@ -906,7 +938,7 @@ function getMascotAsset(message, kind) {
           <td><b style="color: #34d399; font-size:14px;">${r.total_good_kg || 0} кг</b></td>
           <td style="color: #fbbf24; font-weight:700;">${r.chips_kg || 0} кг</td>
           <td style="color: #f87171;">${r.defect_kg || 0} кг</td>
-          <td style="color: #94a3b8;">${Number(r.dust_kg || 0).toFixed(1)} кг</td>
+          <td style="color: #94a3b8;">${Number(r.dust_bags_kg ?? r.dust_kg ?? 0).toLocaleString('ru-RU')} кг</td>
           <td style="color: #38bdf8; font-weight:700;">${planKg > 0 ? planKg + ' кг' : '—'}</td>
           <td style="color: #10b981; font-weight:700;">${planKg > 0 ? planPercent + '%' : '—'}</td>
           <td>${shiftType}</td>
@@ -929,7 +961,7 @@ function getMascotAsset(message, kind) {
         "Линия": "№" + r.line_number, "Оператор": r.operator_name || "", "Партия": r.batch_number || "", "Код продукта": r.product_code || "", "Цвет RAL": r.ral_color || "",
         "Диапазон": (r.unit_from && r.unit_to) ? `№ ${r.unit_from} — № ${r.unit_to}` : "",
         "Краска (кг)": r.total_good_kg || 0, "Чипсы / П-ф (кг)": r.chips_kg || 0, "Брак (кг)": r.defect_kg || 0,
-        "Пыль (кг)": r.dust_kg || 0, "План (кг)": r.plan_kg || "",
+        "Пыль (кг)": r.dust_kg || 0, "Пыль по мешкам при сдаче смены (кг)": r.dust_bags_kg ?? "", "План (кг)": r.plan_kg || "",
         "Выполнение плана (%)": r.plan_kg ? Math.round((Number(r.total_good_kg || 0) / r.plan_kg) * 100) : ""
       };
     });
