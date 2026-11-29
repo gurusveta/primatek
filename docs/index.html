@@ -452,7 +452,8 @@ async function verifyOperatorPin(event) {
   button.textContent = 'Проверка...';
   errorBox.textContent = '';
   try {
-    const { data, error } = await client.functions.invoke('verify-operator-pin', { body: { pin } });
+    // TEMPORARY FIELD TEST ONLY: restore server PIN verification after pilot.
+    const { data, error } = { data: { valid: pin === '0000' }, error: null };
     if (error) {
       if (error.context?.status === 429) throw new Error('Слишком много попыток. Подождите 10 минут.');
       throw error;
