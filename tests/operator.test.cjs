@@ -151,6 +151,9 @@ before(async () => {
     } else if (pathname === '/mock-sdk.js' || pathname === '/mock-css.js') {
       response.setHeader('content-type', 'text/javascript');
       response.end(pathname === '/mock-sdk.js' ? mockSDK : '');
+    } else if (/^\/assets\/mascot-[a-z-]+\.png$/.test(pathname)) {
+      response.setHeader('content-type', 'image/png');
+      response.end(readFileSync('.' + pathname));
     } else if (['/', '/index.html', '/sw.js', '/docs/', '/docs/index.html', '/docs/sw.js', '/docs/dust.js', '/docs/dashboard-workspace.js', '/docs/dashboard.html', '/dashboard.html'].includes(pathname)) {
       const file = pathname.endsWith('/') ? pathname + 'index.html' : pathname;
       response.setHeader('content-type', file.endsWith('.html') ? 'text/html; charset=utf-8' : 'text/javascript');

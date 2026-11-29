@@ -57,7 +57,13 @@ self.addEventListener('fetch', event => {
       }
       return response;
     } catch {
-      return (await cache.match(key)) || Response.error();
+      const cached = await cache.match(key);
+      if (cached) return cached;
+      if (request.destination === 'image') {
+        // An uncached decorative image must also have a valid offline response.
+        return fetch('data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7');
+      }
+      return Response.error();
     }
   })());
 });
