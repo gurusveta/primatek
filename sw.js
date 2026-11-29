@@ -1,7 +1,8 @@
 const scope = new URL(self.registration.scope);
 const cachePrefix = 'primatek-operator-' + scope.pathname + ':';
-const cacheName = cachePrefix + '1';
+const cacheName = cachePrefix + '2';
 const app = new URL('index.html', scope).href;
+const dustScript = new URL('docs/dust.js', scope).href;
 const dependencies = [
   'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2',
   'https://cdn.tailwindcss.com/'
@@ -10,7 +11,7 @@ const dependencies = [
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(cacheName);
-    await cache.add(app);
+    await cache.addAll([app, dustScript]);
     await Promise.all(dependencies.map(async url => {
       const response = await fetch(url, { mode: 'no-cors' });
       if (response.type !== 'opaque' && !response.ok) throw new Error('Dependency unavailable: ' + url);
@@ -37,7 +38,7 @@ self.addEventListener('fetch', event => {
   const isOperatorPage = request.mode === 'navigate' && url.origin === scope.origin &&
     [scope.pathname, new URL(app).pathname].includes(url.pathname);
   const isDependency = dependencies.includes(url.href);
-  const isLocalAsset = url.origin === scope.origin && ['image', 'manifest'].includes(request.destination);
+  const isLocalAsset = url.href === dustScript || url.origin === scope.origin && ['image', 'manifest'].includes(request.destination);
   const isMascot = request.destination === 'image' && url.origin === 'https://raw.githubusercontent.com' &&
     url.pathname.startsWith('/gurusveta/primatek/main/assets/');
   if (!isOperatorPage && !isDependency && !isLocalAsset && !isMascot) return;
@@ -55,10 +56,14 @@ self.addEventListener('fetch', event => {
         await cache.put(key, response.clone()).catch(error => console.error(error));
       }
       return response;
-    } catch (error) {
+    } catch {
       const cached = await cache.match(key);
       if (cached) return cached;
-      throw error;
+      if (request.destination === 'image') {
+        // An uncached decorative image must also have a valid offline response.
+        return fetch('data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7');
+      }
+      return Response.error();
     }
   })());
 });

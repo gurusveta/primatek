@@ -7,7 +7,7 @@ for (const file of ['dashboard.html', 'docs/dashboard.html']) {
   test(file + ' uses the assigned period and preserves the timestamp fallback', () => {
     const html = readFileSync(file, 'utf8');
     const start = html.indexOf('function inReportPeriod(');
-    const end = html.indexOf('function renderTopSummary(', start);
+    const end = html.indexOf('\n  }', start) + '\n  }'.length;
     const inReportPeriod = runInNewContext(html.slice(start, end) + '\ninReportPeriod');
     const night = {
       start: new Date('2026-11-27T20:00:00+03:00'), end: new Date('2026-11-28T08:00:00+03:00'),

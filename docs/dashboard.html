@@ -365,6 +365,7 @@
   const client = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
   let rawReports = [];
+  let currentDust = null;
   const latestPaceByLine = new Map();
   let rawBatches = [];
   let rawPlans = [];
@@ -491,10 +492,11 @@ function getMascotAsset(message, kind) {
       const { planDate: today, shiftName } = getCurrentShiftInfo();
 
       const signal = AbortSignal.timeout(12000);
-      const [reports, batches, plans] = await Promise.all([
+      const [reports, batches, plans, dust] = await Promise.all([
         client.from('shift_reports').select('*').order('created_at', { ascending: false }).limit(500).abortSignal(signal),
         client.from('batches').select('*').eq('status','open').order('opened_at', { ascending: false }).limit(500).abortSignal(signal),
         client.from('shift_plans').select('*').eq('plan_date', today).eq('shift', shiftName).abortSignal(signal),
+        loadCurrentDust(today, shiftName),
         loadLinePace(today + '|' + shiftName, signal)
       ]);
       const error = reports.error || batches.error || plans.error;
@@ -502,6 +504,7 @@ function getMascotAsset(message, kind) {
       rawReports = reports.data || [];
       rawBatches = batches.data || [];
       rawPlans = plans.data || [];
+      currentDust = dust;
 
       renderLiveLineCards();
       void refreshSupervisorShift();
@@ -514,6 +517,17 @@ function getMascotAsset(message, kind) {
       syncErr.innerText = 'Не удалось обновить данные. Проверьте соединение и попробуйте ещё раз.';
       syncErr.classList.remove('hidden');
       return false;
+    }
+  }
+
+  async function loadCurrentDust(date, shiftName) {
+    const key = date + '|' + shiftName;
+    try {
+      const rows = await rangeDust({from: date, to: date});
+      return {key, rows: rows.filter(row => row.shift_key === key)};
+    } catch (error) {
+      console.error('Не удалось загрузить пыль за смену:', error);
+      return null;
     }
   }
 
@@ -593,6 +607,10 @@ function getMascotAsset(message, kind) {
         Number(r.line_number) === lineNum && inReportPeriod(r, period) &&
         ['PRODUCTION', 'PARTY_CLOSE', 'SHIFT_CLOSE'].includes(r.event_type)
       );
+      // Historical events carry dust deltas. The bag totals are counted once.
+      const dustKg = currentDust?.key === period.planDate + '|' + period.shiftName
+        ? shiftTotals(currentShiftEvents, currentDust.rows.filter(row => Number(row.line_number) === lineNum)).dust
+        : null;
       shiftKg = currentShiftEvents.reduce((sum, r) => sum + (Number(r.total_good_kg) || 0), 0);
       chipsKg = currentShiftEvents.reduce((sum, r) => sum + (Number(r.chips_kg) || 0), 0);
 
@@ -670,6 +688,7 @@ function getMascotAsset(message, kind) {
           <div class="output-label">Готовая краска за смену</div>
           <div class="output-val">${latestOutput ? finishedKg.toLocaleString('ru-RU') + ' кг' : '—'}</div>
           ${chipsKg > 0 ? `<div class="output-sub">Полукомпоненты: ${chipsKg.toLocaleString('ru-RU')} кг</div>` : ''}
+          <div class="output-sub">Пыль за смену: ${dustKg === null ? '—' : kgText(dustKg)}</div>
           <div class="output-time">${timeText}</div>
           ${paceText ? `<div class="output-sub">${paceText}</div>` : ''}
         </div>
