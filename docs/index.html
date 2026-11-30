@@ -577,6 +577,7 @@ window.onload = async () => {
     document.getElementById('operatorName').value = local.operator;
     enterWorkMode();
     await refreshWorkSession();
+    restorePaceMeasurement();
   }
   startDustSync();
   window.addEventListener('online', refreshWorkSession);
@@ -1422,7 +1423,7 @@ async function resolvePendingProduction() {
   if (event === 'SHIFT_CLOSE') {
     Object.assign(local, {
       shiftAccepted: false, operator: '', handoverStatus: null, shiftKey: null,
-      shiftStartISO: null, sessionId: null, productionStarts: null, cachedBatch: null,
+      shiftStartISO: null, sessionId: null, productionStarts: null, cachedBatch: null, paceDraft: null,
       unitDrafts: {}, closeDrafts: {}, activeComponents: {}, confirmedKg: 0
     });
   }
@@ -1459,8 +1460,47 @@ function updatePaceAvailability() {
   document.getElementById('openPaceButton').classList.toggle('hidden', !canMeasurePace());
 }
 
+function persistPaceMeasurement() {
+  local.paceDraft = { startedAt: paceStartedAt, record: paceRecord, sessionId: local.sessionId || null };
+  saveLocal();
+}
+
+function restorePaceMeasurement() {
+  const draft = local.paceDraft;
+  if (!draft) return false;
+  const record = draft.record;
+  if (!canMeasurePace() || !record || !Number.isFinite(draft.startedAt) ||
+      draft.sessionId !== (local.sessionId || null) ||
+      record.line_number !== local.line || record.shift_key !== getReportPeriod().key ||
+      record.batch_id !== String(batch.id) ||
+      record.production_stage !== (batch.package_type === 'mix' ? activeComp : 'unit')) {
+    resetPaceMeasurement();
+    return false;
+  }
+  paceStartedAt = draft.startedAt;
+  paceRecord = record;
+  clearInterval(paceTimer);
+  if (record.elapsed_ms) {
+    document.getElementById('paceReadout').textContent =
+      Math.round(UNIT_WEIGHT * 3600000 / record.elapsed_ms).toLocaleString('ru-RU') + ' кг/ч';
+    document.getElementById('paceHint').classList.add('hidden');
+    document.getElementById('paceAction').textContent = 'Отправить замер';
+    document.getElementById('paceRetry').classList.remove('hidden');
+  } else {
+    document.getElementById('paceHint').textContent = 'Полная коробка выехала';
+    document.getElementById('paceHint').classList.remove('hidden');
+    document.getElementById('paceAction').textContent = 'Стоп';
+    document.getElementById('paceRetry').classList.add('hidden');
+    renderPaceTimer();
+    paceTimer = setInterval(renderPaceTimer, 250);
+  }
+  openModal('modalPace');
+  return true;
+}
+
 function openPaceMeasurement() {
   if (!canMeasurePace()) return;
+  if (restorePaceMeasurement()) return;
   resetPaceMeasurement();
   openModal('modalPace');
   document.getElementById('paceAction').focus();
@@ -1471,6 +1511,8 @@ function resetPaceMeasurement() {
   clearInterval(paceTimer);
   paceStartedAt = null;
   paceRecord = null;
+  delete local.paceDraft;
+  saveLocal();
   document.getElementById('paceReadout').textContent = '00:00';
   document.getElementById('paceHint').textContent = 'Пустая коробка въехала';
   document.getElementById('paceHint').classList.remove('hidden');
@@ -1511,6 +1553,7 @@ async function advancePaceMeasurement() {
       production_stage: batch.package_type === 'mix' ? activeComp : 'unit'
     };
     paceStartedAt = now;
+    persistPaceMeasurement();
     document.getElementById('paceHint').textContent = 'Полная коробка выехала';
     document.getElementById('paceAction').textContent = 'Стоп';
     paceTimer = setInterval(renderPaceTimer, 250);
@@ -1527,6 +1570,7 @@ async function advancePaceMeasurement() {
   clearInterval(paceTimer);
   paceRecord.elapsed_ms = elapsed;
   paceRecord.measured_at = new Date(now).toISOString();
+  persistPaceMeasurement();
   document.getElementById('paceReadout').textContent =
     Math.round(UNIT_WEIGHT * 3600000 / elapsed).toLocaleString('ru-RU') + ' кг/ч';
   document.getElementById('paceHint').classList.add('hidden');
