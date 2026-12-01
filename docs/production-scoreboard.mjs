@@ -211,7 +211,7 @@ const journalClient = useServerJournal ? supabase.createClient(SUPABASE_URL, SUP
 const journalReader = useServerJournal ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
   accessToken: async () => null
 }) : null;
-setupProductionEvents({ client: journalClient, publicClient: journalReader, local: !useServerJournal }, PRIMATEK_LINES, events => {
+setupProductionEvents({ client: journalClient, publicClient: journalReader, local: !useServerJournal }, HISTORICAL_LINES, events => {
   improvements = events;
   if (snapshot) render();
 });
