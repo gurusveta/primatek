@@ -197,6 +197,47 @@ export function setupProductionEvents({ client, publicClient, local }, lineNumbe
     return button;
   }
 
+  const confirmation = get('confirm');
+  let confirmedAction = null;
+  confirmation.addEventListener('close', () => {
+    const action = confirmedAction;
+    confirmedAction = null;
+    if (confirmation.returnValue === 'confirm' && action) action();
+  });
+
+  function confirmEvent(row, remove) {
+    if (busy || confirmation.open) return;
+    get('confirm-title').textContent = remove ? 'Удалить событие окончательно?' : 'Архивировать событие?';
+    get('confirm-text').textContent = remove
+      ? '«' + row.title + '» и его история будут удалены из журнала этого браузера.'
+      : '«' + row.title + '» останется в журнале. Его отметки исчезнут с графиков.';
+    const button = get('confirm-action');
+    button.textContent = remove ? 'Удалить окончательно' : 'Подтвердить архивирование';
+    button.classList.toggle('production-event-danger', remove);
+    confirmation.returnValue = '';
+    confirmedAction = remove ? () => removeLocalEvent(row) : () => void save(row, { archived: true });
+    confirmation.showModal();
+  }
+
+  function removeLocalEvent(row) {
+    if (!local || busy || role !== 'editor') return;
+    try {
+      const state = readLocal();
+      const saved = state.events.find(event => event.id === row.id);
+      if (!saved || saved.revision !== row.revision) {
+        void load().then(() => { message.textContent = 'Событие уже изменилось. Проверьте журнал.'; });
+        return;
+      }
+      state.events = state.events.filter(event => event.id !== row.id);
+      state.history = state.history.filter(version => version.event_id !== row.id);
+      localStorage.setItem(localKey, JSON.stringify(state));
+      intent = 'list';
+      void load();
+    } catch {
+      message.textContent = 'Не удалось удалить событие из хранилища браузера.';
+    }
+  }
+
   function renderList() {
     const from = get('from').value;
     const to = get('to').value;
@@ -257,11 +298,13 @@ export function setupProductionEvents({ client, publicClient, local }, lineNumbe
       });
       item.append(details);
       if (role) item.append(revisions);
-      if (role === 'editor' && !row.archived) {
+      if (role === 'editor' && (!row.archived || local)) {
         const controls = text('div', '', 'board-actions');
-        controls.append(action('Редактировать', () => openForm(row)), action('Архивировать', () => {
-          if (window.confirm('Перенести событие в архив и убрать его отметку с графиков?')) void save(row, { archived: true });
-        }));
+        if (!row.archived) {
+          controls.append(action('Редактировать', () => openForm(row)),
+            action('Архивировать', () => confirmEvent(row, false)));
+        }
+        if (local) controls.append(action('Удалить', () => confirmEvent(row, true)));
         item.append(controls);
       }
       list.append(item);

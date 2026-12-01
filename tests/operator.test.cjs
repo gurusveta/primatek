@@ -168,7 +168,8 @@ function handleRequest({ method, table, args }) {
       }
       report.created_at = new Date().toISOString();
       database.reports.unshift(report);
-      if (update) Object.assign(database.batch, update);
+      if (update) Object.assign([database.batch, ...(database.additionalBatches || [])]
+        .find(batch => batch.id === report.batch_id) || database.batch, update);
       if (database.loseResponse) {
         database.loseResponse = false;
         return { error: { message: 'simulated lost response' } };
@@ -189,7 +190,7 @@ function handleRequest({ method, table, args }) {
   const rows = {
     operator_dust_bags: bags, operator_dust_shift_totals: [...dustTotals.values()],
     operator_dust_batch_totals: [], line_pace_measurements: [], supervisor_shift_reports: [],
-    batches: [database.batch], shift_reports: database.reports,
+    batches: [database.batch, ...(database.additionalBatches || [])], shift_reports: database.reports,
     shift_plans: database.plans || []
   }[table];
   let selected = rows.filter(row => Object.entries(args.filters)
@@ -288,7 +289,7 @@ async function accept(page, key) {
 }
 
 function localState(page) {
-  return page.evaluate(key => JSON.parse(localStorage.getItem(key)), stateKey);
+  return page.evaluate(() => JSON.parse(localStorage.getItem('primatek_line_shift_v1:' + local.line)) || local);
 }
 
 test('early night handover survives offline cold reload at 23:41 and keeps box, dust and defects', async t => {
@@ -397,7 +398,7 @@ test('legacy session keeps its original key across the boundary and SHIFT_CLOSE 
   assert.equal(database.reports[0].dust_bags_kg, 2);
 
   await page.reload();
-  await page.waitForFunction(key => !JSON.parse(localStorage.getItem(key)).shiftAccepted, stateKey);
+  await page.waitForFunction(() => !JSON.parse(localStorage.getItem('primatek_line_shift_v1:' + local.line)).shiftAccepted);
   assert.equal(database.reports.length, 1);
   assert.equal(database.reports[0].event_type, 'SHIFT_CLOSE');
   assert.equal(database.reports[0].shift_key, legacy.shiftKey);
@@ -543,6 +544,7 @@ test('updating in the existing mobile browser profile preserves an accepted shif
   await page.locator('#boxUnitInput').fill('362');
   assert.equal(await page.locator('#boxUnitInput').inputValue(), '362');
 
+  const persistedNumber = await page.evaluate(() => local.unitDrafts?.[batch.id]?.unit || batch.last_unit);
   database.previousOperatorFile = undefined;
   await page.clock.setSystemTime(new Date('2026-11-26T20:04:00+03:00'));
   await page.reload();
@@ -553,7 +555,7 @@ test('updating in the existing mobile browser profile preserves an accepted shif
   assert.equal(await page.locator('#languageSelect').inputValue(), 'uz');
   assert.equal(await page.locator('#badgeDust').innerText(), '2.0 kg');
   assert.equal(await page.locator('#badgeDefect').innerText(), '20 кг');
-  assert.equal(await page.locator('#boxUnitInput').inputValue(), previousOperatorFile ? '359' : '362');
+  assert.equal(await page.locator('#boxUnitInput').inputValue(), String(persistedNumber));
 });
 
 test('repair reasons stay distinct in RU, UZ, TJ, on dashboard and in export without altering the historical reason', async t => {
@@ -934,6 +936,7 @@ test('production changes journal creates, filters, edits and archives with isola
   assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
   const cleaning = list.locator('article').filter({ hasText: 'Cleaning Team' });
   await cleaning.getByRole('button', {name: 'Архивировать'}).click();
+  await page.getByRole('button', {name: 'Подтвердить архивирование'}).click();
   await cleaning.getByText('В архиве', {exact: false}).waitFor();
   await cleaning.getByText('История изменений').click();
   await cleaning.getByText('Архивировано', {exact: false}).waitFor();
@@ -1011,7 +1014,11 @@ test('integrated local journal persists beside production indicators without eve
   await form.getByLabel('Название').fill('Уточнённая схема подготовки');
   await form.getByRole('button', { name: 'Сохранить' }).click();
   await list.getByRole('heading', { name: 'Уточнённая схема подготовки' }).waitFor();
+  await list.getByRole('button', { name: 'Удалить', exact: true }).click();
+  await page.locator('#production-event-confirm').getByRole('button', {name: 'Отмена'}).click();
+  assert.equal(await markers.count(), 2);
   await list.getByRole('button', { name: 'Архивировать' }).click();
+  await page.getByRole('button', {name: 'Подтвердить архивирование'}).click();
   await list.getByText('В архиве', { exact: false }).waitFor();
   await list.getByText('История изменений').click();
   await list.getByText('Архивировано', { exact: false }).waitFor();
@@ -1020,5 +1027,86 @@ test('integrated local journal persists beside production indicators without eve
   assert.equal(await page.locator('#scoreboard-shop').innerText(), '0,1');
   assert.ok(requests.some(request => request.table === 'shift_reports' && request.method === 'select'));
   assert.ok(requests.every(request => !request.table.startsWith('production_event') && request.method === 'select'));
+  await page.locator('#production-event-journal').click();
+  await list.getByRole('button', { name: 'Удалить', exact: true }).click();
+  await page.getByRole('button', {name: 'Удалить окончательно'}).click();
+  await list.getByText('События за выбранный период не найдены.').waitFor();
+  await page.reload();
+  await page.locator('#production-event-journal').click();
+  await list.getByText('События за выбранный период не найдены.').waitFor();
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('primatek-production-events-local-v1'))),
+    { events: [], history: [] });
+  await page.locator('#production-event-list-add').click();
+  await form.getByLabel('Дата внедрения').fill('2026-11-30');
+  await form.getByLabel('Название').fill('Ошибочное событие');
+  await form.getByLabel('Описание').fill('Проверка прямого удаления.');
+  await form.getByRole('button', { name: 'Сохранить' }).click();
+  await list.getByRole('heading', { name: 'Ошибочное событие' }).waitFor();
+  await page.locator('#production-event-close').click();
+  await page.locator('#scoreboard-expand').click();
+  await markers.last().waitFor();
+  assert.equal(await markers.count(), 2);
+  await page.locator('#production-event-journal').click();
+  await list.getByRole('button', { name: 'Удалить', exact: true }).click();
+  await page.getByRole('button', { name: 'Удалить окончательно' }).click();
+  await list.getByText('События за выбранный период не найдены.').waitFor();
+  await page.locator('#production-event-close').click();
+  assert.equal(await markers.count(), 0);
   assert.deepEqual(errors, []);
+});
+
+test('operator keeps independent shifts, parties and dust on lines 2 and 4 and counts one actual shift', async t => {
+  const { page } = await openApp(t, '2026-11-27T18:00:00+03:00');
+  const key = '2026-11-27|ДЕНЬ';
+  database.batch.line_number = 2;
+  database.additionalBatches = [{ ...fixture('mix').batch, id: 2, line_number: 4, batch_number: 'MIX' }];
+  async function switchTo(line) {
+    await Promise.all([
+      page.waitForURL(target => target.searchParams.get('line') === String(line)),
+      page.evaluate(line => selectLine(line), line)
+    ]);
+    await page.waitForFunction(() => batchVerified && !refreshingWork);
+  }
+  await switchTo(2);
+  await accept(page, key);
+  const two = (await localState(page)).sessionId;
+  await page.locator('#boxUnitInput').fill('361');
+  await page.evaluate(() => {
+    document.getElementById('dustInput').value = '2';
+    addDust();
+  });
+  await switchTo(4);
+  await accept(page, key);
+  const four = (await localState(page)).sessionId;
+  assert.notEqual(two, four);
+  await page.locator('#mixUnitInput').fill('5');
+  await page.evaluate(() => setComponent('comp2'));
+  await page.locator('#mixUnitInput').fill('8');
+  await page.evaluate(() => setComponent('finished'));
+  await page.locator('#mixUnitInput').fill('6');
+  assert.equal(await page.locator('#badgeDust').innerText(), '0,0 кг');
+
+  await switchTo(2);
+  assert.equal(await page.locator('#boxUnitInput').inputValue(), '361');
+  assert.equal(await page.locator('#badgeDust').innerText(), '2,0 кг');
+  await page.evaluate(() => submitFinalShift());
+  assert.equal((await localState(page)).shiftAccepted, false);
+  assert.equal(database.batch.last_unit, 361);
+  await page.waitForFunction(() => batchVerified && !refreshingWork);
+  await switchTo(4);
+  assert.equal(await page.locator('#mixUnitInput').inputValue(), '6');
+  assert.equal((await localState(page)).sessionId, four);
+  await page.evaluate(() => submitFinalShift());
+  assert.equal((await localState(page)).shiftAccepted, false);
+  assert.deepEqual(database.reports.filter(row => row.event_type === 'SHIFT_CLOSE')
+    .map(row => [row.line_number, row.total_good_kg, row.dust_bags_kg]).sort((a,b) => a[0]-b[0]), [[2,40,2],[4,80,0]]);
+  assert.equal(database.reports.filter(row => row.line_number === 4).reduce((sum, row) => sum + (row.total_good_kg || 0), 0), 180);
+  assert.ok([database.batch, ...database.additionalBatches].every(batch => batch.status === 'open'));
+  await page.locator('#statsOperatorName').evaluate(el => { el.value = 'Тест Оператор'; });
+  await page.locator('#customDateFrom').evaluate(el => { el.value = '2026-11-27'; });
+  await page.locator('#customDateTo').evaluate(el => { el.value = '2026-11-27'; });
+  await page.evaluate(() => loadStats());
+  assert.equal(await page.locator('#stDayShifts').textContent(), '1');
+  assert.equal(await page.locator('#stPaintKg').textContent(), '220 кг');
+  assert.equal(await page.locator('#stEarnedRub').textContent(), '110 ₽');
 });

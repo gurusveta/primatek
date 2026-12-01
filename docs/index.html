@@ -88,6 +88,10 @@
 </header>
 
 <main class="p-3 max-w-md mx-auto space-y-3">
+  <label id="workLinePicker" class="hidden flex items-center justify-between bg-[#131c31] rounded-xl px-3 py-2 text-xs">
+    Линия
+    <select id="workLineSelect" class="bg-[#1a2744] rounded-lg px-2 py-1 text-white" onchange="selectLine(Number(this.value))"></select>
+  </label>
 
   <!-- ПРИЁМКА -->
   <div id="handoverSection" class="bg-[#131c31] border border-[#233152] rounded-2xl p-4 shadow-lg space-y-3">
@@ -427,7 +431,7 @@
 <script>
 const SUPABASE_URL = "https://oqhrzruxubqthqyxmdcg.supabase.co";
 const SUPABASE_KEY = "sb_publishable_m5YmzYjW1BpotrbaRpCdgA__kYvilf3";
-const PRIMATEK_LINES = [1, 5, 6, 7, 8, 13, 14, 15];
+const PRIMATEK_LINES = [1, 2, 4, 5, 6, 7, 14, 15];
 const EARNING_RATE = 0.5;
 const UNIT_WEIGHT = 20;
 const COMP_NAMES = { comp1: '1 п/ф', comp2: '2 п/ф', finished: 'Готовая краска' };
@@ -483,12 +487,38 @@ async function verifyOperatorPin(event) {
 initPinGate();
 
 // ===== Локальное состояние: только настройки телефона, НЕ правда о партии =====
-let local = JSON.parse(localStorage.getItem('primatek_local_v2')) || {
-  line: 6, operator: '', shiftAccepted: false, handoverStatus: null,
+const lineStatePrefix = 'primatek_line_shift_v1:';
+const dualLines = [2, 4];
+function readOperatorState(key) {
+  const value = localStorage.getItem(key);
+  // A malformed state must surface as an error rather than being silently replaced.
+  return value === null ? null : JSON.parse(value);
+}
+
+const legacyState = readOperatorState('primatek_local_v2');
+function readLineState(line) {
+  return readOperatorState(lineStatePrefix + line) ??
+    (Number(legacyState?.line) === line ? legacyState : null);
+}
+function canOpenLine(line) {
+  if (PRIMATEK_LINES.includes(line)) return true;
+  return [8, 13].includes(line) && Boolean(readLineState(line)?.shiftAccepted || readLineState(line)?.pendingProduction);
+}
+
+const requestedLine = Number(new URLSearchParams(location.search).get('line'));
+const lastLine = Number(localStorage.getItem('primatek_selected_line_v1') ?? legacyState?.line);
+const selectedLine = [requestedLine, lastLine, 6].find(canOpenLine);
+let local = readLineState(selectedLine) || {
+  line: selectedLine, operator: '', shiftAccepted: false, handoverStatus: null,
   lineStatus: 'В РАБОТЕ', repairReason: '', defects: [], dust: [], planKg: 0,
   shiftKey: null, shiftStartISO: null
 };
-function saveLocal() { localStorage.setItem('primatek_local_v2', JSON.stringify(local)); }
+local.line = selectedLine;
+localStorage.setItem('primatek_selected_line_v1', String(selectedLine));
+function saveLocal() { localStorage.setItem(lineStatePrefix + selectedLine, JSON.stringify(local)); }
+
+// Preserve the old key for rollback and copy its contents only into the corresponding line.
+saveLocal();
 
 // ===== Серверная правда =====
 let batch = null;          // открытая партия линии из таблицы batches
@@ -581,7 +611,7 @@ window.onload = async () => {
   }
   startDustSync();
   window.addEventListener('online', refreshWorkSession);
-  window.addEventListener('pageshow', event => { if (event.persisted) refreshWorkSession(); });
+  window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) refreshWorkSession();
   });
@@ -637,16 +667,31 @@ function updateShiftBadge() {
 }
 
 function renderLines() {
-  document.getElementById('lineButtons').innerHTML = PRIMATEK_LINES.map(num => `
-    <button onclick="selectLine(${num})" class="py-2 text-xs font-black rounded-xl border border-[#233152] ${num === local.line ? 'bg-[#0072ce] text-white border-[#38bdf8]' : 'bg-[#080d1a] text-[#cbd5e1]'}">${num}</button>`).join('');
+  const available = [...PRIMATEK_LINES, ...[8, 13].filter(line => !PRIMATEK_LINES.includes(line) && canOpenLine(line))];
+  document.getElementById('lineButtons').innerHTML = available.map(num => {
+    const accepted = readLineState(num)?.shiftAccepted;
+    const label = accepted ? 'Линия ' + num + ' · смена принята' : 'Линия ' + num;
+    return `<button onclick="selectLine(${num})" aria-label="${label}" class="py-2 text-xs font-black rounded-xl border border-[#233152] ${num === local.line ? 'bg-[#0072ce] text-white border-[#38bdf8]' : 'bg-[#080d1a] text-[#cbd5e1]'}">${num}${accepted ? ' •' : ''}</button>`;
+  }).join('');
+  const picker = document.getElementById('workLineSelect');
+  picker.replaceChildren(...dualLines.map(line => new Option('№ ' + line +
+    (readLineState(line)?.shiftAccepted ? ' · смена принята' : ''), line)));
+  picker.value = local.line;
+  document.getElementById('workLinePicker').classList.toggle('hidden',
+    !local.shiftAccepted || !dualLines.includes(local.line));
 }
 
-async function selectLine(num) {
-  if (local.shiftAccepted || busy) return;
-  local.line = num; saveLocal(); renderLines();
-  await refreshBatch();
-  checkHandoverReady();
-  loadPlanFromCloud();
+function selectLine(num) {
+  if (num === local.line || !canOpenLine(num)) return;
+  if (busy || refreshingWork || (local.shiftAccepted && !dualLines.includes(local.line))) {
+    document.getElementById('workLineSelect').value = local.line;
+    return;
+  }
+  saveLocal();
+  const url = new URL(location.href);
+  url.searchParams.set('line', num);
+  // Navigation gives each line its own in-memory production, timers and requests.
+  location.assign(url);
 }
 
 function keepDraftsFromPreviousBatch() {
@@ -793,6 +838,12 @@ function checkHandoverReady() {
 
 async function acceptHandover() {
   if (busy || local.shiftAccepted) return;
+  if ([...new Set([...PRIMATEK_LINES, 8, 13])].some(line => line !== local.line &&
+      !(dualLines.includes(line) && dualLines.includes(local.line)) &&
+      (readLineState(line)?.shiftAccepted || readLineState(line)?.pendingProduction))) {
+    showNotice('Сначала завершите принятую смену на другой линии.');
+    return;
+  }
   busy = true;
   const btn = document.getElementById('btnAcceptHandover');
   btn.innerText = 'Отправка...'; btn.disabled = true;
@@ -869,6 +920,7 @@ function snapshotOf(b) {
 }
 
 function enterWorkMode() {
+  renderLines();
   document.getElementById('handoverSection').classList.add('hidden');
   document.getElementById('handoverCompact').classList.remove('hidden');
   document.getElementById('gamificationBlock').classList.remove('hidden');
@@ -1767,27 +1819,42 @@ function openStatsModal() {
   openModal('statsModal'); loadStats();
 }
 
+function legacyStatisticsShift(timestamp) {
+  const at = Date.parse(timestamp);
+  if (!Number.isFinite(at)) return null;
+  const localTime = new Date(at + 3 * 3600000);
+  const hour = localTime.getUTCHours();
+  if (hour < 8) localTime.setUTCDate(localTime.getUTCDate() - 1);
+  return localTime.toISOString().slice(0, 10) + '|' + (hour >= 8 && hour < 20 ? 'ДЕНЬ' : 'НОЧЬ');
+}
+
 async function loadStats() {
   const op = document.getElementById('statsOperatorName').value.trim().toUpperCase();
   const from = document.getElementById('customDateFrom').value, to = document.getElementById('customDateTo').value;
   if (!op||!from||!to) return;
   try {
-    const { data, error } = await client.from('shift_reports').select('*')
-      .eq('operator_name', op).in('event_type',['SHIFT_CLOSE','PARTY_CLOSE','PRODUCTION'])
-      .gte('created_at', from+'T00:00:00').lte('created_at', to+'T23:59:59');
-    if (error) throw error;
-    const rows = data||[];
-    const shifts = rows.filter(r=>r.event_type==='SHIFT_CLOSE');
-    let day=0,night=0;
-    shifts.forEach(r => {
-      const h = new Date(r.created_at).getHours();
-      const name = r.shift_key?.split('|')[1] || (h >= 8 && h < 20 ? 'ДЕНЬ' : 'НОЧЬ');
-      if (name === 'ДЕНЬ') day++;
-      else night++;
-    });
+    const rows = [];
+    const size = 500;
+    for (let offset = 0; ; offset += size) {
+      const { data, error } = await client.from('shift_reports').select('*')
+        .eq('operator_name', op).in('event_type', ['SHIFT_CLOSE', 'PARTY_CLOSE', 'PRODUCTION'])
+        .order('id').range(offset, offset + size - 1);
+      if (error) throw error;
+      const page = data || [];
+      for (const row of page) {
+        const key = row.shift_key || legacyStatisticsShift(row.created_at);
+        if (!key) continue;
+        const [date] = key.split('|');
+        if (date >= from && date <= to) rows.push({ row, key });
+      }
+      if (page.length < size) break;
+    }
+    const shifts = new Set(rows.filter(({ row }) => row.event_type === 'SHIFT_CLOSE').map(({ key }) => key));
+    const day = [...shifts].filter(key => key.endsWith('|ДЕНЬ')).length;
+    const night = [...shifts].filter(key => key.endsWith('|НОЧЬ')).length;
     // кг: новые записи считаем по дельтам, старые (без shift_key) — по снимку SHIFT_CLOSE/PARTY_CLOSE
     let kg=0;
-    rows.forEach(r=>{
+    rows.forEach(({ row: r })=>{
       if (r.shift_key) {
         kg += (+r.delta_comp1_kg||0)+(+r.delta_comp2_kg||0)+(+r.delta_finished_kg||0)+(+r.delta_boxes_kg||0)-(+r.defect_kg||0);
       } else if (r.event_type!=='PRODUCTION') {

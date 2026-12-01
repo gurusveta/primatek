@@ -161,3 +161,17 @@ test('журнал читается до верхней границы с паг
   assert.deepEqual(await fetchReports(client, { after: 9 }),
     { rows: [], lastId: 9, changedRows: [] });
 });
+
+test('смена по Москве начинается в 08:00 или 20:00 и сравнивается по прошедшим часам', async () => {
+  const { periodWindows } = await data;
+  for (const [now, start, previousEnd] of [
+    ['2026-12-01T04:30:00+03:00', '2026-11-30T20:00:00+03:00', '2026-11-30T16:30:00+03:00'],
+    ['2026-12-01T08:00:00+03:00', '2026-12-01T08:00:00+03:00', '2026-11-30T20:00:00+03:00'],
+    ['2026-12-01T20:00:00+03:00', '2026-12-01T20:00:00+03:00', '2026-12-01T08:00:00+03:00']
+  ]) {
+    const { current, comparison, history } = periodWindows('shift', Date.parse(now));
+    assert.deepEqual(current, { from: Date.parse(start), to: Date.parse(now) });
+    assert.equal(comparison[1].to, Date.parse(previousEnd));
+    assert.equal(history.at(-2).to - history.at(-2).from, 12 * 3600000);
+  }
+});

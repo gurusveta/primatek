@@ -3,10 +3,11 @@ import { eventScope } from './production-events.mjs';
 const width = 560, height = 220;
 const left = 57, right = 544, top = 36, bottom = 187;
 const svgNS = 'http://www.w3.org/2000/svg';
-const tickFormat = new Intl.NumberFormat('ru-RU', { maximumSignificantDigits: 3 });
-const valueFormat = new Intl.NumberFormat('ru-RU', { maximumSignificantDigits: 10 });
+const tickFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
+const valueFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
 const dateOptions = { timeZone: 'Europe/Moscow', month: 'short' };
 const shortDate = new Intl.DateTimeFormat('ru-RU', { ...dateOptions, day: 'numeric' });
+const shortShift = new Intl.DateTimeFormat('ru-RU', { ...dateOptions, day: 'numeric', hour: '2-digit', minute: '2-digit' });
 const shortMonth = new Intl.DateTimeFormat('ru-RU', { ...dateOptions, year: '2-digit' });
 const date = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', dateStyle: 'medium' });
 
@@ -36,7 +37,7 @@ export function renderChart(metric, points, markers, period) {
   figure.append(html('figcaption', '', metric.label + ', ' + metric.unit));
   const values = points.map(p => p.result[metric.key]);
   const hasData = values.some(value => value !== null);
-  const step = axisStep(Math.max(...values, 0));
+  const step = Math.max(0.01, axisStep(Math.max(...values, 0)));
   const stage = html('div', 'scoreboard-stage');
   const plot = svg('svg', { viewBox: `0 0 ${width} ${height}`, 'aria-hidden': 'true' });
   stage.append(plot);
@@ -52,11 +53,11 @@ export function renderChart(metric, points, markers, period) {
     if (hasData) plot.append(svg('text', { x: left - 8, y: yy + 4, 'text-anchor': 'end' }, tickFormat.format(i * step)));
   }
 
-  const format = period === 'month' ? shortMonth : shortDate;
+  const format = period === 'month' ? shortMonth : period === 'shift' ? shortShift : shortDate;
   for (const i of [0, 2, 4, 6, 8, points.length - 1]) {
     const xx = x(i);
     plot.append(svg('line', { class: 'scoreboard-grid vertical', x1: xx, x2: xx, y1: top, y2: bottom }));
-    plot.append(svg('text', { class: i === 2 || i === 6 ? 'scoreboard-minor-date' : '',
+    plot.append(svg('text', { class: (i === 2 || i === 6 || (period === 'shift' && i === 8)) ? 'scoreboard-minor-date' : '',
       x: xx, y: bottom + 21, 'text-anchor': 'middle' }, format.format(points[i].window.from)));
   }
 
@@ -110,7 +111,7 @@ export function renderChart(metric, points, markers, period) {
   points.forEach(({ window, result }, i) => {
     const value = values[i];
     if (value === null) return;
-    const label = `${date.format(window.from)} · ${valueFormat.format(value)} ${metric.unit} · ${result.quality === 'verified' ? 'подтверждено' : 'оценка по журналу'}`;
+    const label = `${(period === 'shift' ? shortShift : date).format(window.from)} · ${value > 0 && value < 0.01 ? '< 0,01' : valueFormat.format(value)} ${metric.unit} · ${result.quality === 'verified' ? 'подтверждено' : 'оценка по журналу'}`;
     const point = html('button', 'scoreboard-point ' + result.quality + (i === last ? ' latest' : ''));
     point.type = 'button';
     point.setAttribute('aria-label', label);

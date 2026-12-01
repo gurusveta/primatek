@@ -12,7 +12,7 @@ const fullscreen = element('fullscreen');
 const history = element('history');
 const amount = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
 const formatAmount = value => value > 0 && value < 0.01 ? '< 0,01' : amount.format(value);
-const change = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1, signDisplay: 'exceptZero', style: 'percent' });
+const change = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2, signDisplay: 'exceptZero', style: 'percent' });
 const date = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', year: 'numeric' });
 const time = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
 const metrics = [
@@ -159,8 +159,8 @@ function render() {
       const arrow = make('span', 'scoreboard-arrow', direction);
       arrow.setAttribute('aria-hidden', 'true');
       const magnitude = Math.abs(delta);
-      const formatted = magnitude && magnitude < 0.1
-        ? (delta > 0 ? '+' : '−') + '< 0,1 %'
+      const formatted = magnitude && magnitude < 0.01
+        ? (delta > 0 ? '+' : '−') + '< 0,01 %'
         : change.format(delta / 100);
       node.replaceChildren(arrow, make('strong', '', formatted));
       if (comparisonNow.quality === 'recorded') node.append(make('small', '', 'по журналу'));
@@ -211,7 +211,7 @@ const journalClient = useServerJournal ? supabase.createClient(SUPABASE_URL, SUP
 const journalReader = useServerJournal ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
   accessToken: async () => null
 }) : null;
-setupProductionEvents({ client: journalClient, publicClient: journalReader, local: !useServerJournal }, PRIMATEK_LINES, events => {
+setupProductionEvents({ client: journalClient, publicClient: journalReader, local: !useServerJournal }, HISTORICAL_LINES, events => {
   improvements = events;
   if (snapshot) render();
 });
