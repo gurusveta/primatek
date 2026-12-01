@@ -558,7 +558,8 @@ function getShiftInfo(now = new Date()) {
 }
 
 function renderHandoverPeriods() {
-  const current = getShiftInfo();
+  const now = new Date();
+  const current = getShiftInfo(now);
   const next = getShiftInfo(current.end);
   const select = document.getElementById('handoverShift');
   select.replaceChildren(...[current, next].map(period => {
@@ -568,6 +569,8 @@ function renderHandoverPeriods() {
     option.append(' · ' + period.planDate);
     return option;
   }));
+  // Incoming shift is the default during the last 30 minutes of the current shift.
+  select.value = current.end.getTime() - now.getTime() <= 30 * 60 * 1000 ? next.key : current.key;
 }
 
 async function refreshWorkSession() {
