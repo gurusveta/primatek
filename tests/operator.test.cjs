@@ -453,6 +453,7 @@ for (const [time, oldKey, nextKey] of [
 ]) {
   test('early handover uses the selected period for plan and fact: ' + nextKey, async t => {
     const { page } = await openApp(t, time);
+    assert.equal(await page.locator('#handoverShift').inputValue(), nextKey);
     const work = { line_number: 6, event_type: 'PRODUCTION', batch_id: 1, operator_name: 'ДРУГОЙ ОПЕРАТОР' };
     database.reports = [
       { ...work, shift_key: oldKey, total_good_kg: 160 },
