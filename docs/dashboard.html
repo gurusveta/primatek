@@ -344,20 +344,35 @@
         </header>
         <p class="scoreboard-note" id="scoreboard-window"></p>
         <div class="scoreboard-metrics">
-          <article class="summary-card">
-            <h3 class="card-title">Отдача цеха</h3>
+          <article class="scoreboard-kpi">
+            <h3>Отдача цеха</h3>
             <p class="scoreboard-reading"><strong id="scoreboard-shop">—</strong> <span>т/ч</span></p>
-            <p class="scoreboard-note" id="scoreboard-shop-change"></p>
+            <div class="scoreboard-comparison">
+              <p id="scoreboard-shop-change"></p>
+              <p class="scoreboard-previous">Ранее <span id="scoreboard-shop-previous">—</span></p>
+            </div>
           </article>
-          <article class="summary-card">
-            <h3 class="card-title">Удельная отдача оборудования</h3>
+          <article class="scoreboard-kpi">
+            <h3>Удельная отдача оборудования</h3>
             <p class="scoreboard-reading"><strong id="scoreboard-equipment">—</strong> <span>кг/машино-час</span></p>
-            <p class="scoreboard-note" id="scoreboard-equipment-change"></p>
+            <div class="scoreboard-comparison">
+              <p id="scoreboard-equipment-change"></p>
+              <p class="scoreboard-previous">Ранее <span id="scoreboard-equipment-previous">—</span></p>
+            </div>
           </article>
         </div>
+        <dl class="scoreboard-inputs">
+          <div><dt>Выпуск готовой краски</dt><dd><strong id="scoreboard-output">—</strong> т</dd></div>
+          <div><dt>Календарное время</dt><dd><strong id="scoreboard-hours">—</strong> ч</dd></div>
+          <div><dt>Плановый фонд оборудования</dt><dd><strong id="scoreboard-fund">—</strong> машино-часов</dd></div>
+        </dl>
         <p class="scoreboard-note" id="scoreboard-quality" role="status">Загрузка производственных данных…</p>
         <div id="scoreboard-history" hidden>
           <div class="scoreboard-metrics" id="scoreboard-charts"></div>
+          <div class="scoreboard-legend">
+            <span class="verified">Подтверждённые данные</span>
+            <span class="recorded">Оценка по журналу</span>
+          </div>
           <ul class="scoreboard-improvements" id="scoreboard-improvements" hidden></ul>
         </div>
       </section>

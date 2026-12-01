@@ -175,7 +175,7 @@ before(async () => {
     } else if (/^\/assets\/mascot-[a-z-]+\.png$/.test(pathname)) {
       response.setHeader('content-type', 'image/png');
       response.end(readFileSync('.' + pathname));
-    } else if (/^\/docs\/production-scoreboard(?:-data|-config)?\.mjs$/.test(pathname) ||
+    } else if (/^\/docs\/production-scoreboard(?:-data|-config|-chart)?\.mjs$/.test(pathname) ||
         pathname === '/docs/production-scoreboard.css') {
       response.setHeader('content-type', pathname.endsWith('.css') ? 'text/css' : 'text/javascript');
       response.end(readFileSync('.' + pathname));
@@ -641,6 +641,7 @@ test('production scoreboard renders register estimates, period controls and full
     line_number: 6, defect_kg: 0, unit_from: 1, unit_to: 30, delta_boxes_kg: 600, total_good_kg: 600
   };
   database.reports = [
+    { ...base, id: 0, batch_id: 'older', created_at: '2026-11-27T04:00:00Z' },
     { ...base, id: 1, created_at: '2026-11-29T04:00:00Z' },
     { ...base, id: 2, created_at: '2026-11-30T04:00:00Z',
       unit_from: 31, unit_to: 90, delta_boxes_kg: 1200, total_good_kg: 1200 },
@@ -660,6 +661,11 @@ test('production scoreboard renders register estimates, period controls and full
   await page.goto(url + '/docs/dashboard.html');
   await page.waitForFunction(() => document.getElementById('scoreboard-shop').textContent === '0,1');
   assert.match(await page.locator('#scoreboard-shop-change').innerText(), /\+100/);
+  assert.equal(await page.locator('#scoreboard-shop-change .scoreboard-arrow').innerText(), '↑');
+  assert.equal(await page.locator('#scoreboard-shop-previous').innerText(), '0,05 т/ч');
+  assert.equal(await page.locator('#scoreboard-output').innerText(), '1,2');
+  assert.equal(await page.locator('#scoreboard-hours').innerText(), '12');
+  assert.equal(await page.locator('#scoreboard-fund').innerText(), '—');
   assert.match(await page.locator('#scoreboard-equipment-change').innerText(), /Нет подтверждённого/);
   assert.equal(await page.locator('#scoreboard-history').isVisible(), false);
   assert.equal(await page.locator('#production-scoreboard-slot + #linesGrid').count(), 1);
@@ -667,6 +673,17 @@ test('production scoreboard renders register estimates, period controls and full
   assert.equal(await page.locator('#scoreboard-charts figure').count(), 2);
   assert.match(await page.locator('#scoreboard-improvements').innerText(), /Тестовая отметка/);
   assert.equal(await page.locator('.scoreboard-marker').count(), 2);
+  const shop = page.locator('#scoreboard-charts figure').first();
+  const equipment = page.locator('#scoreboard-charts figure').last();
+  assert.equal(await shop.locator('.scoreboard-point.recorded').count(), 3);
+  assert.equal(await shop.locator('.scoreboard-line.recorded').count(), 1);
+  assert.equal(await shop.locator('.scoreboard-area').count(), 1);
+  assert.equal(await shop.locator('.scoreboard-point.latest').count(), 1);
+  assert.equal(await equipment.locator('.scoreboard-point').count(), 0);
+  await shop.locator('.scoreboard-point').first().hover();
+  assert.match(await shop.locator('.scoreboard-chart-reading').innerText(), /27 нояб.*оценка по журналу/);
+  await shop.locator('.scoreboard-point.latest').click();
+  assert.match(await shop.locator('.scoreboard-chart-reading').innerText(), /30 нояб.*т\/ч/);
   for (const width of [1440, 768, 390]) {
     await page.setViewportSize({ width, height: 900 });
     assert.equal(await page.locator('#production-scoreboard').evaluate(el => el.scrollWidth <= el.clientWidth), true);
@@ -678,6 +695,8 @@ test('production scoreboard renders register estimates, period controls and full
   assert.equal(await page.locator('#scoreboard-history').isVisible(), true);
   await page.selectOption('#scoreboard-period', 'month');
   assert.equal(await page.locator('#scoreboard-shop').innerText(), '< 0,01');
+  assert.equal(await shop.locator('.scoreboard-point').count(), 1);
+  assert.equal(await shop.locator('.scoreboard-line').count(), 0);
   database.failScoreboardRead = true;
   await page.locator('#refreshDashboardButton').click();
   await page.waitForFunction(() => document.getElementById('scoreboard-quality').textContent.includes('Ошибка обновления'));

@@ -1,3 +1,4 @@
+import { renderChart } from './production-scoreboard-chart.mjs';
 import { verifiedOutput, lineCalendar, improvements } from './production-scoreboard-config.mjs';
 import { periodWindows, normalizeReports, createScoreboard, percentage, fetchReports } from './production-scoreboard-data.mjs';
 
@@ -124,42 +125,6 @@ function make(tag, className, content) {
   return node;
 }
 
-function renderChart(metric, points) {
-  const fig = make('figure', 'scoreboard-chart');
-  fig.append(make('figcaption', '', metric.label + ', ' + metric.unit));
-  const plotted = points.map(p => p.result[metric.key]);
-  const max = Math.max(...plotted, 0);
-  const plot = make('ol', 'scoreboard-plot');
-  const reading = make('p', 'scoreboard-note');
-  points.forEach(({ window, result, markers }, i) => {
-    const value = plotted[i];
-    const label = date.format(window.from) + ' · ' + (value === null ? 'нет данных' :
-      formatAmount(value) + ' ' + metric.unit + (result.quality === 'recorded' ? ' по журналу' : ' подтверждено'));
-    const point = make('li', 'scoreboard-point');
-    point.title = [label, ...markers.map(m => m.label)].join('\n');
-    point.setAttribute('aria-label', point.title);
-    point.tabIndex = 0;
-    const showReading = () => { reading.textContent = point.title.replaceAll('\n', ' · '); };
-    point.addEventListener('focus', showReading);
-    point.addEventListener('click', showReading);
-    if (i === points.length - 1) showReading();
-    if (value === null) {
-      point.append(make('span', 'scoreboard-gap', '–'));
-    } else {
-      const bar = make('span', 'scoreboard-bar ' + result.quality);
-      bar.style.height = (max > 0 ? value / max * 100 : 0) + '%';
-      point.append(bar);
-    }
-    if (markers.length) point.append(make('span', 'scoreboard-marker', '◆'));
-    plot.append(point);
-  });
-  const axis = make('div', 'scoreboard-axis scoreboard-note');
-  axis.append(make('span', '', date.format(points[0].window.from)), make('span', '', date.format(points.at(-1).window.from)));
-  fig.append(plot, axis, reading);
-  if (plotted.every(v => v === null)) fig.append(make('p', 'scoreboard-note', 'За эти периоды данных нет.'));
-  return fig;
-}
-
 function render() {
   if (!snapshot) {
     element('quality').textContent = 'Не удалось загрузить журнал выпуска. Данные недоступны.';
@@ -169,18 +134,34 @@ function render() {
   const resultFor = createScoreboard(snapshot.entries, verifiedOutput, lineCalendar);
   const currentResult = resultFor(current);
   const [comparisonNow, comparisonBefore] = comparison.map(resultFor);
-  for (const { key } of metrics) {
+  const display = (id, value) => { element(id).textContent = value === null ? '—' : formatAmount(value); };
+  display('output', currentResult.kg === null ? null : currentResult.kg / 1000);
+  display('hours', currentResult.hours);
+  display('fund', currentResult.machineHours);
+  for (const { key, unit } of metrics) {
     const value = currentResult[key];
-    element(key).textContent = value === null ? '—' : formatAmount(value);
+    display(key, value);
+    const previous = element(key + '-previous');
+    const before = comparisonBefore[key];
+    previous.textContent = before === null ? '—' : formatAmount(before) + ' ' + unit;
+    previous.title = time.formatRange(comparison[1].from, comparison[1].to) + ' МСК' +
+      (before !== null && comparisonBefore.quality === 'recorded' ? ' · оценка по журналу' : '');
     const delta = percentage(comparisonNow, comparisonBefore, key);
     const node = element(key + '-change');
-    node.className = 'scoreboard-note';
+    node.className = 'scoreboard-change';
     node.removeAttribute('title');
     if (delta !== null) {
       if (delta > 0) node.classList.add('scoreboard-up');
       if (delta < 0) node.classList.add('scoreboard-down');
-      node.textContent = change.format(delta / 100) + ' к сопоставимому периоду' +
-        (comparisonNow.quality === 'recorded' ? ' · по журналу' : '');
+      const direction = delta > 0 ? '↑' : delta < 0 ? '↓' : '→';
+      const arrow = make('span', 'scoreboard-arrow', direction);
+      arrow.setAttribute('aria-hidden', 'true');
+      const magnitude = Math.abs(delta);
+      const formatted = magnitude && magnitude < 0.1
+        ? (delta > 0 ? '+' : '−') + '< 0,1 %'
+        : change.format(delta / 100);
+      node.replaceChildren(arrow, make('strong', '', formatted));
+      if (comparisonNow.quality === 'recorded') node.append(make('small', '', 'по журналу'));
       node.title = time.formatRange(comparison[1].from, comparison[1].to) + ' МСК';
     } else if (key === 'equipment' && currentResult.machineHours === null) {
       node.textContent = 'Нет подтверждённого планового фонда линий';
@@ -208,15 +189,14 @@ function render() {
   ].filter(Boolean).join(' ');
 
   const markers = improvements.map(m => ({ ...m, at: Date.parse(m.date + 'T00:00:00+03:00') }))
-    .filter(m => m.at >= windows[0].from && m.at <= snapshot.now)
+    .filter(m => m.at >= windows[0].from && m.at < snapshot.now)
     .sort((a, b) => a.at - b.at);
   const points = windows.map(window => ({
     window,
-    result: resultFor(window),
-    markers: markers.filter(m => m.at >= window.from && m.at < window.to)
+    result: resultFor(window)
   }));
-  element('charts').replaceChildren(...metrics.map(m => renderChart(m, points)));
+  element('charts').replaceChildren(...metrics.map(m => renderChart(m, points, markers, period.value)));
   const list = element('improvements');
   list.hidden = markers.length === 0;
-  list.replaceChildren(...markers.map(m => make('li', '', date.format(m.at) + ' · ' + m.label)));
+  list.replaceChildren(...markers.map((m, i) => make('li', '', (i + 1) + ' · ' + date.format(m.at) + ' · ' + m.label)));
 }

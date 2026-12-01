@@ -155,6 +155,8 @@ export function createScoreboard(entries, verifiedOutput, lineCalendar) {
     return {
       shop: kg !== null && hours > 0 ? kg / 1000 / hours : null,
       equipment: kg !== null && machineHours > 0 ? kg / machineHours : null,
+      kg,
+      hours,
       machineHours,
       quality: confirmed !== null ? 'verified' : kg !== null ? 'recorded' : 'missing',
       excluded: recorded.length - accepted.length,

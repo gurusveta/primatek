@@ -21,9 +21,12 @@ test('отсутствие отчётов отличается от подтве
   const calendar = [{ from: start, to: end, lines: [1] }];
   const missing = createScoreboard(normalizeReports([bareClose]), [], calendar)(window);
   assert.equal(missing.shop, null);
+  assert.equal(missing.kg, null);
+  assert.equal(missing.hours, 24);
   assert.equal(missing.equipment, null);
   const zero = createScoreboard([], [{ from: start, to: end, kg: 0 }], calendar)(window);
   assert.equal(zero.shop, 0);
+  assert.equal(zero.kg, 0);
   assert.equal(zero.equipment, 0);
   assert.equal(zero.quality, 'verified');
   assert.equal(percentage(zero, zero, 'shop'), 0);
