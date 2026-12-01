@@ -332,6 +332,8 @@
         <header class="scoreboard-header">
           <h2 id="scoreboard-title">Производственное табло</h2>
           <div class="scoreboard-controls board-actions">
+            <button type="button" class="tab-btn" id="production-event-add">+ Событие</button>
+            <button type="button" class="tab-btn" id="production-event-journal">Журнал событий</button>
             <label for="scoreboard-period">Период</label>
             <select id="scoreboard-period" class="filter-select">
               <option value="day">Сутки</option>
@@ -367,6 +369,53 @@
           <div><dt>Плановый фонд оборудования</dt><dd><strong id="scoreboard-fund">—</strong> машино-часов</dd></div>
         </dl>
         <p class="scoreboard-note" id="scoreboard-quality" role="status">Загрузка производственных данных…</p>
+        <p id="production-event-status" class="scoreboard-note" role="status" hidden></p>
+        <dialog id="production-event-dialog" class="board-dialog production-event-dialog" aria-labelledby="production-event-heading">
+          <header class="board-actions">
+            <h2 id="production-event-heading">Журнал производственных изменений</h2>
+            <button type="button" id="production-event-close">Закрыть</button>
+          </header>
+          <p id="production-event-message" role="status"></p>
+          <form id="production-event-login" class="production-event-form" hidden>
+            <label>Рабочий email <input name="email" type="email" autocomplete="username" required></label>
+            <label>Пароль <input name="password" type="password" autocomplete="current-password" required></label>
+            <div class="board-actions"><button type="submit">Войти в журнал</button></div>
+          </form>
+          <div id="production-event-list-view" hidden>
+            <div class="board-filters production-event-filters">
+              <label>С <input id="production-event-from" type="date"></label>
+              <label>По <input id="production-event-to" type="date"></label>
+              <label>Категория <select id="production-event-category"></select></label>
+              <label>Линия <select id="production-event-line"></select></label>
+            </div>
+            <div class="board-actions production-event-actions">
+              <button type="button" id="production-event-list-add" hidden>+ Событие</button>
+              <button type="button" id="production-event-reload">Обновить</button>
+              <button type="button" id="production-event-signin" hidden>Войти как редактор</button>
+              <button type="button" id="production-event-signout" hidden>Выйти из журнала</button>
+            </div>
+            <div id="production-event-list" class="board-stack"></div>
+          </div>
+          <form id="production-event-form" class="production-event-form" hidden>
+            <div class="production-event-fields">
+              <label>Дата внедрения <input name="event_date" type="date" min="1900-01-01" max="9999-12-31" required></label>
+              <label>Категория <select name="category" required></select></label>
+            </div>
+            <label>Название <input name="title" maxlength="160" required></label>
+            <fieldset>
+              <legend>Область применения</legend>
+              <label><input type="radio" name="scope" value="shop" checked> Весь цех</label>
+              <label><input type="radio" name="scope" value="lines"> Выбранные линии</label>
+              <div id="production-event-lines" class="production-event-lines" hidden></div>
+            </fieldset>
+            <label>Описание <textarea name="description" rows="4" maxlength="4000" required></textarea></label>
+            <label>Ожидаемый результат <textarea name="expected_result" rows="2" maxlength="2000"></textarea></label>
+            <div class="board-actions">
+              <button type="submit">Сохранить</button>
+              <button type="button" id="production-event-cancel">Отмена</button>
+            </div>
+          </form>
+        </dialog>
         <div id="scoreboard-history" hidden>
           <div class="scoreboard-metrics" id="scoreboard-charts"></div>
           <div class="scoreboard-legend">
