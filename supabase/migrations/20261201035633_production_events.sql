@@ -50,6 +50,10 @@ alter table public.production_event_history enable row level security;
 
 revoke all on public.production_event_members, public.production_events, public.production_event_history
   from public, anon, authenticated;
+-- Public dashboard readers see active event content. Author metadata, archives and
+-- revision history use the authenticated membership policies below.
+grant select (id, event_date, category, title, lines, description, expected_result)
+  on public.production_events to anon;
 grant select on public.production_event_members, public.production_events, public.production_event_history to authenticated;
 grant insert (id, event_date, category, title, lines, description, expected_result)
   on public.production_events to authenticated;
@@ -58,6 +62,8 @@ grant update (event_date, category, title, lines, description, expected_result, 
 
 create policy production_event_own_membership on public.production_event_members
   for select to authenticated using (user_id = (select auth.uid()));
+create policy production_event_public_read on public.production_events
+  for select to anon using (not archived);
 create policy production_event_read on public.production_events
   for select to authenticated using (exists (select 1 from public.production_event_members where user_id = (select auth.uid())));
 create policy production_event_history_read on public.production_event_history

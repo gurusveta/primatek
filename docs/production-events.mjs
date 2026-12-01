@@ -39,7 +39,42 @@ async function paged(query) {
   }
 }
 
-export function setupProductionEvents(client, lineNumbers, onChange) {
+const demoKey = 'primatek-production-events-demo-v1';
+const publicFields = 'id,event_date,category,title,lines,description,expected_result';
+
+function readDemo() {
+  const saved = localStorage.getItem(demoKey);
+  if (!saved) return { events: [], history: [] };
+  const state = JSON.parse(saved);
+  if (!Array.isArray(state.events) || !Array.isArray(state.history)) throw Error('Invalid demo journal');
+  return state;
+}
+
+function writeDemo(row, id, changes) {
+  const state = readDemo();
+  const current = state.events.find(event => event.id === id);
+  if (row && (!current || current.archived || current.revision !== row.revision)) return null;
+  if (!row && current) return current;
+  const now = new Date().toISOString();
+  const actor = 'Демонстрационный редактор';
+  const event = {
+    id, archived: false, created_at: now, created_by_name: actor, ...current, ...changes,
+    revision: (current?.revision ?? 0) + 1, updated_at: now, updated_by_name: actor
+  };
+  state.events = [event, ...state.events.filter(item => item.id !== id)];
+  state.history.push({
+    event_id: id, revision: event.revision, action: !row ? 'create' : event.archived ? 'archive' : 'edit',
+    changed_at: now, changed_by_name: actor, snapshot: event
+  });
+  localStorage.setItem(demoKey, JSON.stringify(state));
+  return event;
+}
+
+function chronological(rows) {
+  return rows.sort((a, b) => b.event_date.localeCompare(a.event_date) || a.id.localeCompare(b.id));
+}
+
+export function setupProductionEvents({ client, publicClient, demo }, lineNumbers, onChange) {
   const get = id => document.getElementById('production-event-' + id);
   const dialog = get('dialog');
   const login = get('login');
@@ -47,7 +82,8 @@ export function setupProductionEvents(client, lineNumbers, onChange) {
   const message = get('message');
   const status = get('status');
   let session = null;
-  let role = null;
+  let role = demo ? 'editor' : null;
+  let loaded = false;
   let events = [];
   let generation = 0;
   let accessEpoch = 0;
@@ -88,6 +124,8 @@ export function setupProductionEvents(client, lineNumbers, onChange) {
       : 'Журнал производственных изменений';
     message.textContent = notice;
     get('list-add').hidden = role !== 'editor';
+    get('signin').hidden = demo || Boolean(session);
+    get('signout').hidden = !session;
   }
 
   function publish() {
@@ -98,24 +136,30 @@ export function setupProductionEvents(client, lineNumbers, onChange) {
 
   async function load() {
     const request = ++generation;
-    if (!session) return;
     try {
-      const { data: membership, error } = await client.from('production_event_members')
-        .select('role').eq('user_id', session.user.id).maybeSingle();
-      if (error) throw error;
-      const records = membership ? await paged(() => client.from('production_events').select('*')
-        .order('event_date', { ascending: false }).order('id')) : [];
+      let membership = demo ? { role: 'editor' } : null;
+      if (session) {
+        const { data, error } = await client.from('production_event_members')
+          .select('role').eq('user_id', session.user.id).maybeSingle().abortSignal(AbortSignal.timeout(12000));
+        if (error) throw error;
+        membership = data;
+      }
+      const records = demo ? chronological(readDemo().events) : await paged(() =>
+        (membership ? client : publicClient).from('production_events').select(membership ? '*' : publicFields)
+          .order('event_date', { ascending: false }).order('id').abortSignal(AbortSignal.timeout(12000)));
       if (request !== generation) return;
       role = membership?.role ?? null;
       events = records;
+      loaded = true;
       publish();
       status.hidden = true;
-      if (dialog.open && (form.hidden || role !== 'editor')) openIntent();
+      if (dialog.open && (login.hidden || session) && (form.hidden || role !== 'editor')) openIntent();
     } catch {
       if (request !== generation) return;
-      status.textContent = 'Не удалось обновить журнал событий. Последние загруженные отметки могут быть устаревшими.';
+      status.textContent = demo ? 'Не удалось прочитать демонстрационный журнал из хранилища браузера.' :
+        'Не удалось обновить журнал событий. Последние загруженные отметки могут быть устаревшими.';
       status.hidden = false;
-      if (dialog.open) {
+      if (dialog.open && login.hidden) {
         if (form.hidden) {
           show('list', status.textContent);
           renderList();
@@ -125,16 +169,17 @@ export function setupProductionEvents(client, lineNumbers, onChange) {
   }
 
   function openIntent() {
-    if (!session) {
-      show('login', 'Войдите под своей учётной записью для доступа к журналу.');
+    if (!demo && !session && (intent === 'add' || intent === 'signin')) {
+      show('login', 'Для внесения изменений войдите как редактор.');
       return;
     }
     if (intent === 'add' && role === 'editor') {
       openForm();
       return;
     }
-    show('list', !role ? 'Для этой учётной записи доступ к журналу не назначен.' :
-      intent === 'add' ? 'У вас есть доступ только для просмотра.' : '');
+    const notice = !loaded ? 'Загрузка событий…' :
+      intent === 'add' || intent === 'signin' ? 'У вас есть доступ только для просмотра.' : '';
+    show('list', notice);
     renderList();
   }
 
@@ -142,7 +187,7 @@ export function setupProductionEvents(client, lineNumbers, onChange) {
     intent = which;
     if (!dialog.open) dialog.showModal();
     openIntent();
-    if (session) void load();
+    if (form.hidden && login.hidden) void load();
   }
 
   function action(label, callback) {
@@ -167,7 +212,7 @@ export function setupProductionEvents(client, lineNumbers, onChange) {
       list.append(text('p', 'Дата начала должна предшествовать дате окончания.'));
       return;
     }
-    if (!visible.length && role) list.append(text('p', 'События за выбранный период не найдены.'));
+    if (!visible.length && loaded) list.append(text('p', 'События за выбранный период не найдены.'));
     for (const row of visible) {
       const item = text('article', '', 'production-event-item');
       item.append(text('h3', row.title), text('p',
@@ -176,7 +221,7 @@ export function setupProductionEvents(client, lineNumbers, onChange) {
       const details = text('details', '');
       details.append(text('summary', 'Подробнее'), text('p', row.description));
       if (row.expected_result) details.append(text('p', 'Ожидаемый результат · ' + row.expected_result));
-      details.append(text('p', 'Автор · ' + row.created_by_name + ' · ' + moscow.format(new Date(row.created_at)), 'production-event-meta'),
+      if (row.created_by_name) details.append(text('p', 'Автор · ' + row.created_by_name + ' · ' + moscow.format(new Date(row.created_at)), 'production-event-meta'),
         text('p', 'Последнее изменение · ' + row.updated_by_name + ' · ' + moscow.format(new Date(row.updated_at)), 'production-event-meta'));
       const revisions = text('details', '', 'production-event-revisions');
       revisions.append(text('summary', 'История изменений'));
@@ -185,8 +230,9 @@ export function setupProductionEvents(client, lineNumbers, onChange) {
         const content = text('p', 'Загрузка…');
         revisions.append(content);
         try {
-          const history = await paged(() => client.from('production_event_history')
-            .select('*').eq('event_id', row.id).order('revision', { ascending: false }));
+          const history = demo ? readDemo().history.filter(version => version.event_id === row.id)
+            .sort((a, b) => b.revision - a.revision) : await paged(() => client.from('production_event_history')
+              .select('*').eq('event_id', row.id).order('revision', { ascending: false }).abortSignal(AbortSignal.timeout(12000)));
           const labels = { create: 'Создано', edit: 'Изменено', archive: 'Архивировано' };
           const versions = text('ol', '');
           for (const version of history) {
@@ -209,7 +255,8 @@ export function setupProductionEvents(client, lineNumbers, onChange) {
           }));
         }
       });
-      item.append(details, revisions);
+      item.append(details);
+      if (role) item.append(revisions);
       if (role === 'editor' && !row.archived) {
         const controls = text('div', '', 'board-actions');
         controls.append(action('Редактировать', () => openForm(row)), action('Архивировать', () => {
@@ -243,12 +290,18 @@ export function setupProductionEvents(client, lineNumbers, onChange) {
     submit.disabled = true;
     message.textContent = '';
     try {
-      const table = client.from('production_events');
-      const query = row ? table.update(changes).eq('id', row.id).eq('revision', row.revision)
-        : table.insert({ id: draftId, ...changes });
-      const { data, error } = await query.select('*').maybeSingle();
-      if (epoch !== accessEpoch) return;
-      if (error) throw error;
+      let data;
+      if (demo) {
+        data = writeDemo(row, row?.id ?? draftId, changes);
+      } else {
+        const table = client.from('production_events');
+        const query = row ? table.update(changes).eq('id', row.id).eq('revision', row.revision)
+          : table.insert({ id: draftId, ...changes });
+        const response = await query.select('*').maybeSingle().abortSignal(AbortSignal.timeout(12000));
+        if (epoch !== accessEpoch) return;
+        if (response.error) throw response.error;
+        data = response.data;
+      }
       if (!data) {
         intent = 'list';
         show('list');
@@ -257,10 +310,9 @@ export function setupProductionEvents(client, lineNumbers, onChange) {
         message.textContent = 'Событие уже изменилось или право записи отозвано. Проверьте журнал и повторите действие.';
         return;
       }
-      // Apply the server-confirmed result immediately, even if the following refresh fails.
+      // Apply the saved result immediately, even if the following refresh fails.
       ++generation;
-      events = [data, ...events.filter(event => event.id !== data.id)]
-        .sort((a, b) => b.event_date.localeCompare(a.event_date) || a.id.localeCompare(b.id));
+      events = chronological([data, ...events.filter(event => event.id !== data.id)]);
       publish();
       intent = 'list';
       show('list');
@@ -268,7 +320,8 @@ export function setupProductionEvents(client, lineNumbers, onChange) {
       await load();
     } catch (error) {
       if (epoch !== accessEpoch) return;
-      message.textContent = error.code === '42501' || error.code === 'P0002' ? 'Изменение запрещено. Проверьте полномочия.' :
+      message.textContent = demo ? 'Не удалось сохранить событие в хранилище браузера.' :
+        error.code === '42501' || error.code === 'P0002' ? 'Изменение запрещено. Проверьте полномочия.' :
         error.code === '23505' ? 'Запись с этим ключом уже сохранена. Откройте журнал и обновите список.' :
         'Не удалось подтвердить сохранение. Проверьте связь и повторите попытку.';
     } finally {
@@ -319,6 +372,7 @@ export function setupProductionEvents(client, lineNumbers, onChange) {
       button.disabled = false;
     }
   });
+  get('signin').addEventListener('click', () => open('signin'));
   get('signout').addEventListener('click', async () => {
     try {
       const { error } = await client.auth.signOut({ scope: 'local' });
@@ -327,18 +381,28 @@ export function setupProductionEvents(client, lineNumbers, onChange) {
       message.textContent = 'Не удалось завершить сеанс журнала. Повторите попытку.';
     }
   });
-  client.auth.onAuthStateChange((event, next) => {
-    if (next?.user.id !== session?.user.id || !next) {
+  if (demo) {
+    window.addEventListener('storage', event => { if (event.key === demoKey || event.key === null) void load(); });
+    void load();
+    return;
+  }
+  client.auth.onAuthStateChange((_event, next) => {
+    const signedOut = Boolean(session && !next);
+    if (next?.user.id !== session?.user.id) {
       ++generation;
       ++accessEpoch;
       events = [];
+      loaded = false;
       role = null;
       status.hidden = true;
       publish();
     }
     session = next;
-    if (session) setTimeout(load, 0);
-    else if (dialog.open) openIntent();
+    if (signedOut && dialog.open) {
+      intent = 'list';
+      openIntent();
+    }
+    setTimeout(load, 0);
   });
   window.addEventListener('online', load);
 }

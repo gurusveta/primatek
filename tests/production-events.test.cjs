@@ -32,7 +32,9 @@ test('isolated migration enforces membership, immutable revisions and audit attr
     await db.exec(`reset role; set role ${role}; set request.jwt.claim.sub = '${id}'`);
   }
   await login('', 'anon');
+  assert.deepEqual((await db.query('select title, description from public.production_events')).rows, []);
   await assert.rejects(() => db.query('select * from public.production_events'), { code: '42501' });
+  await assert.rejects(() => db.query('select * from public.production_event_history'), { code: '42501' });
   await assert.rejects(() => db.query(insert), { code: '42501' });
   await login(outsider);
   assert.deepEqual((await db.query('select * from public.production_events')).rows, []);
@@ -48,6 +50,10 @@ test('isolated migration enforces membership, immutable revisions and audit attr
   await assert.rejects(() => db.query("update public.production_event_members set role = 'editor'"), { code: '42501' });
   await assert.rejects(() => db.query("update public.production_events set lines = array[-1]"), { code: '23514' });
   await assert.rejects(() => db.query("update public.production_events set title = 'Подмена', archived = true"), { code: 'P0001' });
+  await login('', 'anon');
+  assert.equal((await db.query('select title, lines, description from public.production_events')).rows[0].title, 'Изменение процесса');
+  await assert.rejects(() => db.query("update public.production_events set title = 'Нельзя'"), { code: '42501' });
+  await assert.rejects(() => db.query("update public.production_events set archived = true"), { code: '42501' });
   await login(reader);
   assert.equal((await db.query('select * from public.production_events')).rows.length, 1);
   await assert.rejects(() => db.query(insert));
@@ -60,6 +66,8 @@ test('isolated migration enforces membership, immutable revisions and audit attr
   assert.equal((await db.query("update public.production_events set archived = false returning id")).rows.length, 0);
   await assert.rejects(() => db.query('delete from public.production_events'), { code: '42501' });
   await assert.rejects(() => db.query('delete from public.production_event_history'), { code: '42501' });
+  await login('', 'anon');
+  assert.deepEqual((await db.query('select id from public.production_events')).rows, []);
   await login(reader);
   const history = (await db.query('select * from public.production_event_history order by revision')).rows;
   assert.deepEqual(history.map(row => row.action), ['create', 'edit', 'archive']);

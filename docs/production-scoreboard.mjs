@@ -64,6 +64,13 @@ period.addEventListener('change', render);
 element('period').disabled = true;
 document.getElementById('refreshDashboardButton').addEventListener('click', refresh);
 window.addEventListener('load', () => {
+  if (eventsDemoMode) {
+    snapshot = { now: Date.now(), entries: [] };
+    period.disabled = false;
+    expand.click();
+    render();
+    return;
+  }
   void refresh();
   setInterval(() => {
     if (!document.hidden) void refresh();
@@ -86,7 +93,7 @@ function reconcile() {
 }
 
 async function refresh() {
-  if (pending) return;
+  if (eventsDemoMode || pending) return;
   pending = true;
   const now = Date.now();
   const full = fullRequested || lastFull === null || now - lastFull >= reconciliationInterval;
@@ -133,7 +140,7 @@ function render() {
     return;
   }
   const { current, comparison, history: windows } = periodWindows(period.value, snapshot.now);
-  const resultFor = createScoreboard(snapshot.entries, verifiedOutput, lineCalendar);
+  const resultFor = createScoreboard(snapshot.entries, eventsDemoMode ? [] : verifiedOutput, eventsDemoMode ? [] : lineCalendar);
   const currentResult = resultFor(current);
   const [comparisonNow, comparisonBefore] = comparison.map(resultFor);
   const display = (id, value) => { element(id).textContent = value === null ? '—' : formatAmount(value); };
@@ -204,10 +211,13 @@ function render() {
 }
 
 // Keep the journal session separate from the operational dashboard and the operator PIN.
-const journalClient = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+const journalClient = eventsDemoMode ? null : supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
   auth: { storageKey: 'primatek-production-events-auth', detectSessionInUrl: false }
 });
-setupProductionEvents(journalClient, PRIMATEK_LINES, events => {
+const journalReader = eventsDemoMode ? null : supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+  accessToken: async () => null
+});
+setupProductionEvents({ client: journalClient, publicClient: journalReader, demo: eventsDemoMode }, PRIMATEK_LINES, events => {
   improvements = events;
   if (snapshot) render();
 });

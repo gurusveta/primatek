@@ -17,7 +17,7 @@ const mockSDK = `
   }
   class Query {
     constructor(table) { this.table = table; this.filters = {}; }
-    select(columns) { this.scoreboard = this.table === 'shift_reports' && (columns === 'id' || columns?.startsWith('id,created_at,operation_id')); return this; }
+    select(columns) { this.publicEvents = this.table === 'production_events' && columns !== '*'; this.scoreboard = this.table === 'shift_reports' && (columns === 'id' || columns?.startsWith('id,created_at,operation_id')); return this; }
     eq(key, value) { this.filters[key] = value; return this; }
     is(key, value) { return this.eq(key, value); }
     in(key, values) { this.filters[key] = values; return this; }
@@ -35,7 +35,7 @@ const mockSDK = `
     update(row) { this.updateRow = row; return this; }
     then(resolve, reject) {
       return request(this.rows ? 'insert' : this.updateRow ? 'update' : 'select',
-        this.table, { filters: this.filters, rows: this.rows, update: this.updateRow, one: this.one, bounds: this.bounds, window: this.window, sort: this.sort, size: this.size, scoreboard: this.scoreboard }).then(resolve, reject);
+        this.table, { filters: this.filters, rows: this.rows, update: this.updateRow, one: this.one, bounds: this.bounds, window: this.window, sort: this.sort, size: this.size, scoreboard: this.scoreboard, publicEvents: this.publicEvents }).then(resolve, reject);
     }
   }
   window.supabase = { createClient: (_, __, options) => {
@@ -111,7 +111,7 @@ function handleRequest({ method, table, args }) {
   if (table === 'production_events') {
     if (database.failEventRead && method === 'select') return { error: { message: 'offline' } };
     if (database.failEventWrite && method !== 'select') return { error: { message: 'offline' } };
-    if (method === 'select') return { data: database.events.slice().sort((a, b) => b.event_date.localeCompare(a.event_date)) };
+    if (method === 'select') return { data: database.events.filter(row => !args.publicEvents || !row.archived).sort((a, b) => b.event_date.localeCompare(a.event_date)) };
     const now = '2026-11-30T09:00:00Z';
     const old = database.events.find(row => row.id === args.filters.id && row.revision === args.filters.revision);
     if (method === 'update' && !old) return { data: null };
@@ -938,6 +938,12 @@ test('production changes journal creates, filters, edits and archives with isola
 
   await page.locator('#production-event-journal').click();
   await page.locator('#production-event-signout').click();
+  await list.getByRole('heading', {name: 'Демонстрационная настройка'}).waitFor();
+  assert.equal(await list.getByRole('heading', {name: /Cleaning Team/}).count(), 0);
+  assert.equal(await list.getByText('История изменений').count(), 0);
+  assert.equal(await list.getByRole('button', {name: 'Редактировать'}).count(), 0);
+  assert.equal(await login.isVisible(), false);
+  await page.locator('#production-event-signin').click();
   await signIn('reader@example.test');
   await list.getByRole('heading', {name: 'Демонстрационная настройка'}).waitFor();
   assert.equal(await list.getByRole('button', {name: 'Редактировать'}).count(), 0);
@@ -946,4 +952,60 @@ test('production changes journal creates, filters, edits and archives with isola
   await page.locator('#production-event-add').click();
   await dialog.getByText('У вас есть доступ только для просмотра.').waitFor();
   assert.deepEqual(errors, []);
+});
+
+test('demo events persist after reload without authentication or production requests', async t => {
+  database = fixture();
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('dialog', dialog => dialog.accept());
+  await page.clock.install({ time: new Date('2026-11-30T09:00:00Z') });
+  const demo = url + '/docs/dashboard.html?events-demo=1';
+  await page.goto(demo);
+  await page.locator('#production-event-demo-banner').waitFor();
+  assert.equal(await page.locator('#scoreboard-history').isVisible(), true);
+  await page.locator('#production-event-add').click();
+  const form = page.locator('#production-event-form');
+  const login = page.locator('#production-event-login');
+  assert.equal(await login.isVisible(), false);
+  await form.getByLabel('Дата внедрения').fill('2026-11-29');
+  await form.getByLabel('Название').fill('Локальное демо');
+  await form.getByLabel('Описание').fill('Данные только в браузере.');
+  await form.getByRole('button', { name: 'Сохранить' }).click();
+  const list = page.locator('#production-event-list');
+  await list.getByRole('heading', { name: 'Локальное демо' }).waitFor();
+  await page.locator('#production-event-close').click();
+  assert.equal(await page.locator('.scoreboard-event-button').count(), 2);
+  assert.equal(await page.locator('#scoreboard-shop').innerText(), '—');
+  const capture = process.env.PRIMATEK_EVENTS_SCREENSHOTS;
+  if (capture) {
+    await page.locator('#scoreboard-fullscreen').click();
+    await page.locator('#scoreboard-dialog[open]').waitFor();
+    await page.locator('.scoreboard-event-button').first().click();
+    await page.screenshot({path: capture + '/production-events-demo-mode.png'});
+  }
+
+  await page.reload();
+  await page.locator('#production-event-journal').click();
+  await list.getByRole('heading', { name: 'Локальное демо' }).waitFor();
+  await list.getByRole('button', { name: 'Редактировать' }).click();
+  await form.getByLabel('Название').fill('Локальное демо уточнено');
+  await form.getByRole('button', { name: 'Сохранить' }).click();
+  await list.getByRole('heading', { name: 'Локальное демо уточнено' }).waitFor();
+  await list.getByRole('button', { name: 'Архивировать' }).click();
+  await list.getByText('В архиве', { exact: false }).waitFor();
+  await page.locator('#production-event-close').click();
+  assert.equal(await page.locator('.scoreboard-event-button').count(), 0);
+  assert.equal(database.requests.length, 0);
+  assert.deepEqual(errors, []);
+
+  await page.goto(url + '/docs/dashboard.html');
+  await page.locator('#production-event-journal').click();
+  await page.getByText('События за выбранный период не найдены.').waitFor();
+  assert.equal(await list.getByText('Локальное демо уточнено').count(), 0);
+  assert.equal(await page.locator('#production-event-demo-banner').isVisible(), false);
+  assert.equal(await login.isVisible(), false);
 });

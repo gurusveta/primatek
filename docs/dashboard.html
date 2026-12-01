@@ -334,6 +334,7 @@
           <div class="scoreboard-controls board-actions">
             <button type="button" class="tab-btn" id="production-event-add">+ Событие</button>
             <button type="button" class="tab-btn" id="production-event-journal">Журнал событий</button>
+            <a class="tab-btn production-event-demo-link" id="production-event-demo-link" href="?events-demo=1">Демо журнала</a>
             <label for="scoreboard-period">Период</label>
             <select id="scoreboard-period" class="filter-select">
               <option value="day">Сутки</option>
@@ -344,6 +345,10 @@
             <button type="button" class="tab-btn" id="scoreboard-fullscreen">На весь экран</button>
           </div>
         </header>
+        <p id="production-event-demo-banner" class="production-event-demo-banner" hidden>
+          <strong>Демонстрационный режим.</strong> События хранятся в этом браузере. Рабочие показатели не загружаются.
+          <a href="./dashboard.html">К рабочему дашборду</a>
+        </p>
         <p class="scoreboard-note" id="scoreboard-window"></p>
         <div class="scoreboard-metrics">
           <article class="scoreboard-kpi">
@@ -375,6 +380,7 @@
             <h2 id="production-event-heading">Журнал производственных изменений</h2>
             <button type="button" id="production-event-close">Закрыть</button>
           </header>
+          <p id="production-event-dialog-demo" class="production-event-demo-banner" hidden>Демонстрационный режим · события хранятся в этом браузере</p>
           <p id="production-event-message" role="status"></p>
           <form id="production-event-login" class="production-event-form" hidden>
             <label>Рабочий email <input name="email" type="email" autocomplete="username" required></label>
@@ -391,7 +397,8 @@
             <div class="board-actions production-event-actions">
               <button type="button" id="production-event-list-add" hidden>+ Событие</button>
               <button type="button" id="production-event-reload">Обновить</button>
-              <button type="button" id="production-event-signout">Выйти из журнала</button>
+              <button type="button" id="production-event-signin" hidden>Войти как редактор</button>
+              <button type="button" id="production-event-signout" hidden>Выйти из журнала</button>
             </div>
             <div id="production-event-list" class="board-stack"></div>
           </div>
@@ -464,7 +471,14 @@
   const SUPABASE_KEY = "sb_publishable_m5YmzYjW1BpotrbaRpCdgA__kYvilf3";
   const PRIMATEK_LINES = [1, 5, 6, 7, 8, 13, 14, 15];
 
-  const client = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+  const eventsDemoMode = new URLSearchParams(location.search).get('events-demo') === '1';
+  const client = eventsDemoMode ? null : supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+  if (eventsDemoMode) {
+    document.body.classList.add('production-events-demo');
+    document.getElementById('production-event-demo-link').hidden = true;
+    document.getElementById('production-event-demo-banner').hidden = false;
+    document.getElementById('production-event-dialog-demo').hidden = false;
+  }
 
   let rawReports = [];
   let currentDust = null;
@@ -473,6 +487,7 @@
   let rawPlans = [];
 
   window.onload = () => {
+    if (eventsDemoMode) return;
     updateDateAndShiftDisplay();
     loadDashboardData();
     setupRealtime();
@@ -491,7 +506,7 @@
   };
 
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) {
+    if (!eventsDemoMode && !document.hidden) {
       updateDateAndShiftDisplay();
       loadDashboardData();
     }
@@ -576,6 +591,7 @@ function getMascotAsset(message, kind) {
   }
 
   function loadDashboardData() {
+    if (eventsDemoMode) return Promise.resolve(false);
     if (dashboardRequest) return dashboardRequest;
     dashboardRequest = fetchDashboardData().finally(() => {
       dashboardRequest = null;
