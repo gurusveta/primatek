@@ -258,3 +258,10 @@
   border-radius: 6px;
   font-size: 13px;
 }
+
+#production-event-confirm { max-width: 430px; }
+#production-event-confirm .production-event-danger {
+  background: #663b47;
+  border-color: #e49299;
+  color: #fff;
+}

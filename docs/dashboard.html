@@ -427,6 +427,15 @@
             </div>
           </form>
         </dialog>
+        <dialog id="production-event-confirm" class="board-dialog production-event-dialog"
+          aria-labelledby="production-event-confirm-title" aria-describedby="production-event-confirm-text">
+          <header><h2 id="production-event-confirm-title"></h2></header>
+          <p id="production-event-confirm-text"></p>
+          <form method="dialog" class="board-actions production-event-actions">
+            <button type="submit" value="cancel" autofocus>Отмена</button>
+            <button type="submit" value="confirm" id="production-event-confirm-action"></button>
+          </form>
+        </dialog>
         <div id="scoreboard-history" hidden>
           <div class="scoreboard-metrics" id="scoreboard-charts"></div>
           <div class="scoreboard-legend">

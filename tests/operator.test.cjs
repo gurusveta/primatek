@@ -936,6 +936,7 @@ test('production changes journal creates, filters, edits and archives with isola
   assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
   const cleaning = list.locator('article').filter({ hasText: 'Cleaning Team' });
   await cleaning.getByRole('button', {name: 'Архивировать'}).click();
+  await page.getByRole('button', {name: 'Подтвердить архивирование'}).click();
   await cleaning.getByText('В архиве', {exact: false}).waitFor();
   await cleaning.getByText('История изменений').click();
   await cleaning.getByText('Архивировано', {exact: false}).waitFor();
@@ -1013,7 +1014,11 @@ test('integrated local journal persists beside production indicators without eve
   await form.getByLabel('Название').fill('Уточнённая схема подготовки');
   await form.getByRole('button', { name: 'Сохранить' }).click();
   await list.getByRole('heading', { name: 'Уточнённая схема подготовки' }).waitFor();
+  await list.getByRole('button', { name: 'Удалить', exact: true }).click();
+  await page.locator('#production-event-confirm').getByRole('button', {name: 'Отмена'}).click();
+  assert.equal(await markers.count(), 2);
   await list.getByRole('button', { name: 'Архивировать' }).click();
+  await page.getByRole('button', {name: 'Подтвердить архивирование'}).click();
   await list.getByText('В архиве', { exact: false }).waitFor();
   await list.getByText('История изменений').click();
   await list.getByText('Архивировано', { exact: false }).waitFor();
@@ -1022,6 +1027,31 @@ test('integrated local journal persists beside production indicators without eve
   assert.equal(await page.locator('#scoreboard-shop').innerText(), '0,1');
   assert.ok(requests.some(request => request.table === 'shift_reports' && request.method === 'select'));
   assert.ok(requests.every(request => !request.table.startsWith('production_event') && request.method === 'select'));
+  await page.locator('#production-event-journal').click();
+  await list.getByRole('button', { name: 'Удалить', exact: true }).click();
+  await page.getByRole('button', {name: 'Удалить окончательно'}).click();
+  await list.getByText('События за выбранный период не найдены.').waitFor();
+  await page.reload();
+  await page.locator('#production-event-journal').click();
+  await list.getByText('События за выбранный период не найдены.').waitFor();
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('primatek-production-events-local-v1'))),
+    { events: [], history: [] });
+  await page.locator('#production-event-list-add').click();
+  await form.getByLabel('Дата внедрения').fill('2026-11-30');
+  await form.getByLabel('Название').fill('Ошибочное событие');
+  await form.getByLabel('Описание').fill('Проверка прямого удаления.');
+  await form.getByRole('button', { name: 'Сохранить' }).click();
+  await list.getByRole('heading', { name: 'Ошибочное событие' }).waitFor();
+  await page.locator('#production-event-close').click();
+  await page.locator('#scoreboard-expand').click();
+  await markers.last().waitFor();
+  assert.equal(await markers.count(), 2);
+  await page.locator('#production-event-journal').click();
+  await list.getByRole('button', { name: 'Удалить', exact: true }).click();
+  await page.getByRole('button', { name: 'Удалить окончательно' }).click();
+  await list.getByText('События за выбранный период не найдены.').waitFor();
+  await page.locator('#production-event-close').click();
+  assert.equal(await markers.count(), 0);
   assert.deepEqual(errors, []);
 });
 
