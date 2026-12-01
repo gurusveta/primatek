@@ -227,18 +227,3 @@
   .production-event-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .production-event-fields { grid-template-columns: 1fr; }
 }
-
-.production-event-demo-banner {
-  padding: 8px 10px;
-  margin: 8px 0;
-  background: #413825;
-  color: #ffe3a2;
-  border: 1px solid #816b42;
-  border-radius: 6px;
-  font-size: 13px;
-}
-.production-event-dialog .production-event-demo-banner { margin: 0 0 12px; }
-.production-event-demo-banner a { color: #fff0c4; text-decoration: underline; }
-.production-event-demo-link { padding: 6px 8px; }
-.production-events-demo :is(.header, .board-nav),
-.production-events-demo #view-live > :not(#production-scoreboard-slot) { display: none; }

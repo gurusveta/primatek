@@ -39,24 +39,24 @@ async function paged(query) {
   }
 }
 
-const demoKey = 'primatek-production-events-demo-v1';
+const localKey = 'primatek-production-events-local-v1';
 const publicFields = 'id,event_date,category,title,lines,description,expected_result';
 
-function readDemo() {
-  const saved = localStorage.getItem(demoKey);
+function readLocal() {
+  const saved = localStorage.getItem(localKey);
   if (!saved) return { events: [], history: [] };
   const state = JSON.parse(saved);
-  if (!Array.isArray(state.events) || !Array.isArray(state.history)) throw Error('Invalid demo journal');
+  if (!Array.isArray(state.events) || !Array.isArray(state.history)) throw Error('Invalid local journal');
   return state;
 }
 
-function writeDemo(row, id, changes) {
-  const state = readDemo();
+function writeLocal(row, id, changes) {
+  const state = readLocal();
   const current = state.events.find(event => event.id === id);
   if (row && (!current || current.archived || current.revision !== row.revision)) return null;
   if (!row && current) return current;
   const now = new Date().toISOString();
-  const actor = 'Демонстрационный редактор';
+  const actor = 'Локальный редактор';
   const event = {
     id, archived: false, created_at: now, created_by_name: actor, ...current, ...changes,
     revision: (current?.revision ?? 0) + 1, updated_at: now, updated_by_name: actor
@@ -66,7 +66,7 @@ function writeDemo(row, id, changes) {
     event_id: id, revision: event.revision, action: !row ? 'create' : event.archived ? 'archive' : 'edit',
     changed_at: now, changed_by_name: actor, snapshot: event
   });
-  localStorage.setItem(demoKey, JSON.stringify(state));
+  localStorage.setItem(localKey, JSON.stringify(state));
   return event;
 }
 
@@ -74,7 +74,7 @@ function chronological(rows) {
   return rows.sort((a, b) => b.event_date.localeCompare(a.event_date) || a.id.localeCompare(b.id));
 }
 
-export function setupProductionEvents({ client, publicClient, demo }, lineNumbers, onChange) {
+export function setupProductionEvents({ client, publicClient, local }, lineNumbers, onChange) {
   const get = id => document.getElementById('production-event-' + id);
   const dialog = get('dialog');
   const login = get('login');
@@ -82,7 +82,7 @@ export function setupProductionEvents({ client, publicClient, demo }, lineNumber
   const message = get('message');
   const status = get('status');
   let session = null;
-  let role = demo ? 'editor' : null;
+  let role = local ? 'editor' : null;
   let loaded = false;
   let events = [];
   let generation = 0;
@@ -124,7 +124,7 @@ export function setupProductionEvents({ client, publicClient, demo }, lineNumber
       : 'Журнал производственных изменений';
     message.textContent = notice;
     get('list-add').hidden = role !== 'editor';
-    get('signin').hidden = demo || Boolean(session);
+    get('signin').hidden = local || Boolean(session);
     get('signout').hidden = !session;
   }
 
@@ -137,14 +137,14 @@ export function setupProductionEvents({ client, publicClient, demo }, lineNumber
   async function load() {
     const request = ++generation;
     try {
-      let membership = demo ? { role: 'editor' } : null;
+      let membership = local ? { role: 'editor' } : null;
       if (session) {
         const { data, error } = await client.from('production_event_members')
           .select('role').eq('user_id', session.user.id).maybeSingle().abortSignal(AbortSignal.timeout(12000));
         if (error) throw error;
         membership = data;
       }
-      const records = demo ? chronological(readDemo().events) : await paged(() =>
+      const records = local ? chronological(readLocal().events) : await paged(() =>
         (membership ? client : publicClient).from('production_events').select(membership ? '*' : publicFields)
           .order('event_date', { ascending: false }).order('id').abortSignal(AbortSignal.timeout(12000)));
       if (request !== generation) return;
@@ -156,7 +156,7 @@ export function setupProductionEvents({ client, publicClient, demo }, lineNumber
       if (dialog.open && (login.hidden || session) && (form.hidden || role !== 'editor')) openIntent();
     } catch {
       if (request !== generation) return;
-      status.textContent = demo ? 'Не удалось прочитать демонстрационный журнал из хранилища браузера.' :
+      status.textContent = local ? 'Не удалось прочитать журнал событий из хранилища браузера.' :
         'Не удалось обновить журнал событий. Последние загруженные отметки могут быть устаревшими.';
       status.hidden = false;
       if (dialog.open && login.hidden) {
@@ -169,7 +169,7 @@ export function setupProductionEvents({ client, publicClient, demo }, lineNumber
   }
 
   function openIntent() {
-    if (!demo && !session && (intent === 'add' || intent === 'signin')) {
+    if (!local && !session && (intent === 'add' || intent === 'signin')) {
       show('login', 'Для внесения изменений войдите как редактор.');
       return;
     }
@@ -230,7 +230,7 @@ export function setupProductionEvents({ client, publicClient, demo }, lineNumber
         const content = text('p', 'Загрузка…');
         revisions.append(content);
         try {
-          const history = demo ? readDemo().history.filter(version => version.event_id === row.id)
+          const history = local ? readLocal().history.filter(version => version.event_id === row.id)
             .sort((a, b) => b.revision - a.revision) : await paged(() => client.from('production_event_history')
               .select('*').eq('event_id', row.id).order('revision', { ascending: false }).abortSignal(AbortSignal.timeout(12000)));
           const labels = { create: 'Создано', edit: 'Изменено', archive: 'Архивировано' };
@@ -291,8 +291,8 @@ export function setupProductionEvents({ client, publicClient, demo }, lineNumber
     message.textContent = '';
     try {
       let data;
-      if (demo) {
-        data = writeDemo(row, row?.id ?? draftId, changes);
+      if (local) {
+        data = writeLocal(row, row?.id ?? draftId, changes);
       } else {
         const table = client.from('production_events');
         const query = row ? table.update(changes).eq('id', row.id).eq('revision', row.revision)
@@ -320,7 +320,7 @@ export function setupProductionEvents({ client, publicClient, demo }, lineNumber
       await load();
     } catch (error) {
       if (epoch !== accessEpoch) return;
-      message.textContent = demo ? 'Не удалось сохранить событие в хранилище браузера.' :
+      message.textContent = local ? 'Не удалось сохранить событие в хранилище браузера.' :
         error.code === '42501' || error.code === 'P0002' ? 'Изменение запрещено. Проверьте полномочия.' :
         error.code === '23505' ? 'Запись с этим ключом уже сохранена. Откройте журнал и обновите список.' :
         'Не удалось подтвердить сохранение. Проверьте связь и повторите попытку.';
@@ -381,8 +381,8 @@ export function setupProductionEvents({ client, publicClient, demo }, lineNumber
       message.textContent = 'Не удалось завершить сеанс журнала. Повторите попытку.';
     }
   });
-  if (demo) {
-    window.addEventListener('storage', event => { if (event.key === demoKey || event.key === null) void load(); });
+  if (local) {
+    window.addEventListener('storage', event => { if (event.key === localKey || event.key === null) void load(); });
     void load();
     return;
   }

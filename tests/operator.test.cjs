@@ -679,6 +679,13 @@ test('dust bags survive lock/resume, offline restart, checkpoint, party changes 
   await board.locator('[data-line="6"]').getByText('Пыль за смену: 31 кг').waitFor();
 });
 
+function useServerJournal(page) {
+  return page.route('**/production-scoreboard-config.mjs', route => route.fulfill({
+    contentType: 'text/javascript',
+    body: "export const verifiedOutput = []; export const lineCalendar = []; export const productionEventStorage = 'supabase';"
+  }));
+}
+
 test('production scoreboard renders register estimates, period controls and fullscreen across viewports', async t => {
   database = fixture();
   const base = {
@@ -696,6 +703,7 @@ test('production scoreboard renders register estimates, period controls and full
   const context = await browser.newContext({ timezoneId: 'America/Los_Angeles' });
   t.after(() => context.close());
   const page = await context.newPage();
+  await useServerJournal(page);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   database.journalRoles['reader@example.test'] = 'reader';
@@ -835,6 +843,7 @@ test('production changes journal creates, filters, edits and archives with isola
   const context = await browser.newContext({ locale: 'ru-RU', viewport: { width: 1440, height: 900 } });
   t.after(() => context.close());
   const page = await context.newPage();
+  await useServerJournal(page);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('dialog', dialog => dialog.accept());
@@ -954,58 +963,62 @@ test('production changes journal creates, filters, edits and archives with isola
   assert.deepEqual(errors, []);
 });
 
-test('demo events persist after reload without authentication or production requests', async t => {
+test('integrated local journal persists beside production indicators without event API calls', async t => {
   database = fixture();
+  database.reports = [{
+    id: 1, created_at: '2026-11-30T04:00:00Z', event_type: 'PRODUCTION',
+    batch_id: 'production-fixture', package_type: 'box', line_number: 6, defect_kg: 0,
+    unit_from: 1, unit_to: 60, delta_boxes_kg: 1200, total_good_kg: 1200
+  }];
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   t.after(() => context.close());
   const page = await context.newPage();
+  const requests = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/test-api') requests.push(request.postDataJSON());
+  });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('dialog', dialog => dialog.accept());
   await page.clock.install({ time: new Date('2026-11-30T09:00:00Z') });
-  const demo = url + '/docs/dashboard.html?events-demo=1';
-  await page.goto(demo);
-  await page.locator('#production-event-demo-banner').waitFor();
-  assert.equal(await page.locator('#scoreboard-history').isVisible(), true);
+  await page.goto(url + '/docs/dashboard.html');
+  await page.waitForFunction(() => document.getElementById('scoreboard-shop').textContent === '0,1');
+  assert.equal(await page.getByText('Демо журнала', { exact: true }).count(), 0);
+  await page.locator('#linesGrid .line-card').first().waitFor();
+  await page.locator('#scoreboard-expand').click();
   await page.locator('#production-event-add').click();
   const form = page.locator('#production-event-form');
   const login = page.locator('#production-event-login');
   assert.equal(await login.isVisible(), false);
-  await form.getByLabel('Дата внедрения').fill('2026-11-29');
-  await form.getByLabel('Название').fill('Локальное демо');
-  await form.getByLabel('Описание').fill('Данные только в браузере.');
+  await form.getByLabel('Дата внедрения').fill('2026-11-30');
+  await form.getByLabel('Название').fill('Новая схема подготовки');
+  await form.getByLabel('Описание').fill('Событие хранится на этом устройстве.');
   await form.getByRole('button', { name: 'Сохранить' }).click();
   const list = page.locator('#production-event-list');
-  await list.getByRole('heading', { name: 'Локальное демо' }).waitFor();
+  await list.getByRole('heading', { name: 'Новая схема подготовки' }).waitFor();
   await page.locator('#production-event-close').click();
-  assert.equal(await page.locator('.scoreboard-event-button').count(), 2);
-  assert.equal(await page.locator('#scoreboard-shop').innerText(), '—');
-  const capture = process.env.PRIMATEK_EVENTS_SCREENSHOTS;
-  if (capture) {
-    await page.locator('#scoreboard-fullscreen').click();
-    await page.locator('#scoreboard-dialog[open]').waitFor();
-    await page.locator('.scoreboard-event-button').first().click();
-    await page.screenshot({path: capture + '/production-events-demo-mode.png'});
-  }
+  const markers = page.locator('.scoreboard-event-button');
+  assert.equal(await markers.count(), 2);
+  assert.equal(await page.locator('#scoreboard-shop').innerText(), '0,1');
 
   await page.reload();
+  await page.locator('#scoreboard-fullscreen').click();
+  await page.locator('#scoreboard-dialog[open]').waitFor();
+  await markers.first().waitFor();
   await page.locator('#production-event-journal').click();
-  await list.getByRole('heading', { name: 'Локальное демо' }).waitFor();
+  await list.getByRole('heading', { name: 'Новая схема подготовки' }).waitFor();
   await list.getByRole('button', { name: 'Редактировать' }).click();
-  await form.getByLabel('Название').fill('Локальное демо уточнено');
+  await form.getByLabel('Название').fill('Уточнённая схема подготовки');
   await form.getByRole('button', { name: 'Сохранить' }).click();
-  await list.getByRole('heading', { name: 'Локальное демо уточнено' }).waitFor();
+  await list.getByRole('heading', { name: 'Уточнённая схема подготовки' }).waitFor();
   await list.getByRole('button', { name: 'Архивировать' }).click();
   await list.getByText('В архиве', { exact: false }).waitFor();
+  await list.getByText('История изменений').click();
+  await list.getByText('Архивировано', { exact: false }).waitFor();
   await page.locator('#production-event-close').click();
-  assert.equal(await page.locator('.scoreboard-event-button').count(), 0);
-  assert.equal(database.requests.length, 0);
+  assert.equal(await markers.count(), 0);
+  assert.equal(await page.locator('#scoreboard-shop').innerText(), '0,1');
+  assert.ok(requests.some(request => request.table === 'shift_reports' && request.method === 'select'));
+  assert.ok(requests.every(request => !request.table.startsWith('production_event') && request.method === 'select'));
   assert.deepEqual(errors, []);
-
-  await page.goto(url + '/docs/dashboard.html');
-  await page.locator('#production-event-journal').click();
-  await page.getByText('События за выбранный период не найдены.').waitFor();
-  assert.equal(await list.getByText('Локальное демо уточнено').count(), 0);
-  assert.equal(await page.locator('#production-event-demo-banner').isVisible(), false);
-  assert.equal(await login.isVisible(), false);
 });
