@@ -9,7 +9,10 @@ export function periodWindows(period, now, count = 12) {
   const y = local.getUTCFullYear(), m = local.getUTCMonth(), d = local.getUTCDate();
   const midnight = Date.UTC(y, m, d) - MSK;
   const monday = midnight - ((local.getUTCDay() + 6) % 7) * DAY;
+  const hour = local.getUTCHours();
+  const shift = midnight + (hour < 8 ? -4 : hour < 20 ? 8 : 20) * HOUR;
   const start = offset => {
+    if (period === 'shift') return shift + offset * 12 * HOUR;
     if (period === 'month') return Date.UTC(y, m + offset, 1) - MSK;
     if (period === 'week') return monday + offset * 7 * DAY;
     return midnight + offset * DAY;

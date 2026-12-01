@@ -337,6 +337,7 @@
             <label for="scoreboard-period">Период</label>
             <select id="scoreboard-period" class="filter-select">
               <option value="day">Сутки</option>
+              <option value="shift">Смена</option>
               <option value="week">Неделя</option>
               <option value="month">Месяц</option>
             </select>
@@ -348,6 +349,9 @@
         <div class="scoreboard-metrics">
           <article class="scoreboard-kpi">
             <h3>Отдача цеха</h3>
+            <details class="scoreboard-help"><summary aria-label="Как рассчитывается отдача цеха">?</summary>
+              <p>Выпуск готовой краски (тонны) ÷ время за период (часы). В календарные часы входят простои, ремонты и чистки.</p>
+            </details>
             <p class="scoreboard-reading"><strong id="scoreboard-shop">—</strong> <span>т/ч</span></p>
             <div class="scoreboard-comparison">
               <p id="scoreboard-shop-change"></p>
@@ -356,6 +360,9 @@
           </article>
           <article class="scoreboard-kpi">
             <h3>Удельная отдача оборудования</h3>
+            <details class="scoreboard-help"><summary aria-label="Как рассчитывается удельная отдача оборудования">?</summary>
+              <p>Выпуск готовой краски (килограммы) ÷ подтверждённый плановый фонд (машино-часы). Состав линий учитывается по историческому календарю.</p>
+            </details>
             <p class="scoreboard-reading"><strong id="scoreboard-equipment">—</strong> <span>кг/машино-час</span></p>
             <div class="scoreboard-comparison">
               <p id="scoreboard-equipment-change"></p>
@@ -365,7 +372,11 @@
         </div>
         <dl class="scoreboard-inputs">
           <div><dt>Выпуск готовой краски</dt><dd><strong id="scoreboard-output">—</strong> т</dd></div>
-          <div><dt>Календарное время</dt><dd><strong id="scoreboard-hours">—</strong> ч</dd></div>
+          <div><dt>Время за период</dt><dd><strong id="scoreboard-hours">—</strong> ч</dd>
+            <details class="scoreboard-help"><summary aria-label="Как рассчитывается время за период">?</summary>
+              <p>Часы от начала выбранного периода до момента расчёта. Смены по Москве: 08:00–20:00 и 20:00–08:00.</p>
+            </details>
+          </div>
           <div><dt>Плановый фонд оборудования</dt><dd><strong id="scoreboard-fund">—</strong> машино-часов</dd></div>
         </dl>
         <p class="scoreboard-note" id="scoreboard-quality" role="status">Загрузка производственных данных…</p>
