@@ -427,7 +427,7 @@
 <script>
 const SUPABASE_URL = "https://oqhrzruxubqthqyxmdcg.supabase.co";
 const SUPABASE_KEY = "sb_publishable_m5YmzYjW1BpotrbaRpCdgA__kYvilf3";
-const PRIMATEK_LINES = [1, 5, 6, 7, 8, 13, 14, 15];
+const PRIMATEK_LINES = [1, 2, 4, 5, 6, 7, 14, 15];
 const EARNING_RATE = 0.5;
 const UNIT_WEIGHT = 20;
 const COMP_NAMES = { comp1: '1 п/ф', comp2: '2 п/ф', finished: 'Готовая краска' };
@@ -488,6 +488,7 @@ let local = JSON.parse(localStorage.getItem('primatek_local_v2')) || {
   lineStatus: 'В РАБОТЕ', repairReason: '', defects: [], dust: [], planKg: 0,
   shiftKey: null, shiftStartISO: null
 };
+if (!local.shiftAccepted && !local.pendingProduction && !PRIMATEK_LINES.includes(local.line)) local.line = 6;
 function saveLocal() { localStorage.setItem('primatek_local_v2', JSON.stringify(local)); }
 
 // ===== Серверная правда =====

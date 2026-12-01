@@ -463,7 +463,8 @@
 <script>
   const SUPABASE_URL = "https://oqhrzruxubqthqyxmdcg.supabase.co";
   const SUPABASE_KEY = "sb_publishable_m5YmzYjW1BpotrbaRpCdgA__kYvilf3";
-  const PRIMATEK_LINES = [1, 5, 6, 7, 8, 13, 14, 15];
+  const PRIMATEK_LINES = [1, 2, 4, 5, 6, 7, 14, 15];
+  const HISTORICAL_LINES = [...new Set([...PRIMATEK_LINES, 8, 13])].sort((a, b) => a - b);
 
   const client = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 

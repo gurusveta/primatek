@@ -22,7 +22,7 @@ const dateAt = offset => {
   today.setUTCDate(today.getUTCDate() + offset);
   return today.toLocaleDateString('sv-SE', {timeZone:'Europe/Moscow'});
 };
-const controlsForLines = () => '<option value="">Все линии</option>' + PRIMATEK_LINES.map(line => '<option>' + line + '</option>').join('');
+const controlsForLines = () => '<option value="">Все линии</option>' + HISTORICAL_LINES.map(line => '<option>' + line + '</option>').join('');
 
 function periodKeyForEvent(row) {
   if (row.shift_key) return row.shift_key;
@@ -54,12 +54,12 @@ function rangeDust(range, line) {
   return readPages(() => client.from('operator_dust_shift_totals')
     .select('shift_key,line_number,operator_session_id,dust_kg')
     .gte('shift_key',range.from+'|ДЕНЬ').lte('shift_key',range.to+'|НОЧЬ')
-    .in('line_number',line ? [line] : PRIMATEK_LINES), 'operator_session_id');
+    .in('line_number',line ? [line] : HISTORICAL_LINES), 'operator_session_id');
 }
 
 function rangeReports(range, line) {
   return readPages(() => {
-    const q = client.from('shift_reports').select('*').in('line_number',line ? [line] : PRIMATEK_LINES)
+    const q = client.from('shift_reports').select('*').in('line_number',line ? [line] : HISTORICAL_LINES)
       .or('and(shift_key.gte.' + range.from + '|ДЕНЬ,shift_key.lte.' + range.to +
         '|НОЧЬ),and(shift_key.is.null,created_at.gte.' + range.start + ',created_at.lt.' + range.end + ')');
     return q;
@@ -287,7 +287,9 @@ function shiftTotals(rows, bags = []) {
 }
 
 function summarizeShift(rows, plans, bags) {
-  return PRIMATEK_LINES.map(line => {
+  const available = new Set([...PRIMATEK_LINES, ...rows.map(row => Number(row.line_number)),
+    ...plans.map(row => Number(row.line_number)), ...bags.map(row => Number(row.line_number))]);
+  return HISTORICAL_LINES.filter(line => available.has(line)).map(line => {
     const events = rows.filter(row => Number(row.line_number) === line);
     const closed = events.filter(row => row.event_type === 'SHIFT_CLOSE');
     const closedSessions = new Set(closed.map(row => row.operator_session_id || row.operator_name));
@@ -453,7 +455,7 @@ function openAnalytics(line = null, range = null) {
 
 function statusIntervals(rows, seeds, range) {
   const start = Date.parse(range.start), end = Math.min(Date.now(),Date.parse(range.end));
-  return PRIMATEK_LINES.flatMap(line => {
+  return HISTORICAL_LINES.flatMap(line => {
     const transitions = [...seeds,...rows].filter(row=>Number(row.line_number)===line &&
       ['STATUS_CHANGE','SHIFT_CLOSE'].includes(row.event_type)).sort((a,b)=>Date.parse(a.created_at)-Date.parse(b.created_at)||Number(a.id)-Number(b.id));
     const changes = [];
@@ -488,7 +490,7 @@ async function loadAnalytics(line) {
         .gte('shift_key',range.from+'|ДЕНЬ').lte('shift_key',range.to+'|НОЧЬ'),'shift_key') : null,
       line ? readPages(()=>client.from('line_pace_measurements').select('*').eq('line_number',line)
         .gte('shift_key',range.from+'|ДЕНЬ').lte('shift_key',range.to+'|НОЧЬ'),'id') : [],
-      Promise.all((line?[line]:PRIMATEK_LINES).map(async number=>{
+      Promise.all((line?[line]:HISTORICAL_LINES).map(async number=>{
         const {data,error}=await client.from('shift_reports').select('*').eq('line_number',number)
           .in('event_type',['STATUS_CHANGE','SHIFT_CLOSE']).lt('created_at',range.start)
           .order('created_at',{ascending:false}).order('id',{ascending:false}).limit(1).maybeSingle();
@@ -514,7 +516,7 @@ async function loadAnalytics(line) {
     for (const row of plans) {
       const key=row.plan_date+'|'+row.shift;
       const number=Number(row.line_number);
-      if ((keys&&!keys.has(key)) || (line ? number!==line : number!==0&&!PRIMATEK_LINES.includes(number))) continue;
+      if ((keys&&!keys.has(key)) || (line ? number!==line : number!==0&&!HISTORICAL_LINES.includes(number))) continue;
       const entry=planned[key] ||= {general:0,lines:0};
       if(number===0) entry.general=Number(row.plan_kg)||0;
       else entry.lines+=Number(row.plan_kg)||0;
@@ -551,7 +553,7 @@ async function loadAnalytics(line) {
       return ms>0 ? [{...interval,ms}] : [];
     })) : intervals;
     analyticsState={line,range,supervisor,points,bySupervisor,intervals:scoped,pace:pace.sort((a,b)=>Date.parse(a.measured_at)-Date.parse(b.measured_at)),
-      lines:PRIMATEK_LINES.map(number=>({line:number,...shiftTotals(produced.filter(row=>Number(row.line_number)===number),
+      lines:HISTORICAL_LINES.map(number=>({line:number,...shiftTotals(produced.filter(row=>Number(row.line_number)===number),
         bags.filter(row=>Number(row.line_number)===number && (!keys || keys.has(row.shift_key))))}))};
     const plan=points.reduce((sum,p)=>sum+p.plan,0), fact=points.reduce((sum,p)=>sum+p.paint,0);
     const last=analyticsState.pace.at(-1);
@@ -732,7 +734,7 @@ function analyticsTables(state) {
       'Темп, кг/ч':Math.round(72000000/row.elapsed_ms)})),
     lines: state.lines.map(row => ({Линия:row.line,'Готовая краска, кг':row.paint,
       'Полукомпоненты, кг':row.parts,'Пыль, кг':row.dust})),
-    status: (state.line ? [state.line] : [null,...PRIMATEK_LINES]).flatMap(line => {
+    status: (state.line ? [state.line] : [null,...HISTORICAL_LINES]).flatMap(line => {
       const intervals = line === null ? state.intervals : state.intervals.filter(row => row.line === line);
       const total = intervals.reduce((sum,row) => sum + row.ms,0);
       return statusesForChart.map(status => {
