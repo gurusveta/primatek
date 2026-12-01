@@ -17,15 +17,17 @@ const mockSDK = `
   }
   class Query {
     constructor(table) { this.table = table; this.filters = {}; }
-    select() { return this; }
+    select(columns) { this.scoreboard = columns?.startsWith('id,created_at,event_type,batch_id,operation_id'); return this; }
     eq(key, value) { this.filters[key] = value; return this; }
     is(key, value) { return this.eq(key, value); }
     in(key, values) { this.filters[key] = values; return this; }
     gte(key, value) { (this.bounds ||= []).push([key, 'gte', value]); return this; }
     lte(key, value) { (this.bounds ||= []).push([key, 'lte', value]); return this; }
-    order() { return this; }
+    gt(key, value) { (this.bounds ||= []).push([key, 'gt', value]); return this; }
+    lt(key, value) { (this.bounds ||= []).push([key, 'lt', value]); return this; }
+    order(key, options) { if (this.scoreboard) this.sort = options.ascending ? 1 : -1; return this; }
     abortSignal() { return this; }
-    limit() { return this; }
+    limit(size) { if (this.scoreboard) this.size = size; return this; }
     range(start, end) { this.window = [start, end + 1]; return this; }
     single() { this.one = true; return this; }
     maybeSingle() { return this.single(); }
@@ -33,7 +35,7 @@ const mockSDK = `
     update(row) { this.updateRow = row; return this; }
     then(resolve, reject) {
       return request(this.rows ? 'insert' : this.updateRow ? 'update' : 'select',
-        this.table, { filters: this.filters, rows: this.rows, update: this.updateRow, one: this.one, bounds: this.bounds, window: this.window }).then(resolve, reject);
+        this.table, { filters: this.filters, rows: this.rows, update: this.updateRow, one: this.one, bounds: this.bounds, window: this.window, sort: this.sort, size: this.size, scoreboard: this.scoreboard }).then(resolve, reject);
     }
   }
   window.supabase = { createClient: () => ({
@@ -119,6 +121,7 @@ function handleRequest({ method, table, args }) {
     return {};
   }
   if (table === 'batches' && database.failBatchRead) return { error: { message: 'connection unavailable' } };
+  if (args.scoreboard && database.failScoreboardRead) return { error: { message: 'connection unavailable' } };
   const bags = [...database.dustBags.values()];
   const dustTotals = new Map();
   for (const bag of bags) {
@@ -135,7 +138,14 @@ function handleRequest({ method, table, args }) {
   }[table];
   let selected = rows.filter(row => Object.entries(args.filters)
     .every(([key, value]) => Array.isArray(value) ? value.includes(row[key]) : row[key] === value) &&
-    (args.bounds || []).every(([key, op, value]) => op === 'gte' ? row[key] >= value : row[key] <= value));
+    (args.bounds || []).every(([key, op, value]) => {
+      if (op === 'gte') return row[key] >= value;
+      if (op === 'gt') return row[key] > value;
+      if (op === 'lt') return row[key] < value;
+      return row[key] <= value;
+    }));
+  if (args.sort) selected.sort((a, b) => args.sort * (a.id - b.id));
+  if (args.size) selected = selected.slice(0, args.size);
   if (args.window) selected = selected.slice(...args.window);
   return { data: args.one ? selected[0] || null : selected };
 }
@@ -153,6 +163,10 @@ before(async () => {
       response.end(pathname === '/mock-sdk.js' ? mockSDK : '');
     } else if (/^\/assets\/mascot-[a-z-]+\.png$/.test(pathname)) {
       response.setHeader('content-type', 'image/png');
+      response.end(readFileSync('.' + pathname));
+    } else if (/^\/docs\/production-scoreboard(?:-data|-config)?\.mjs$/.test(pathname) ||
+        pathname === '/docs/production-scoreboard.css') {
+      response.setHeader('content-type', pathname.endsWith('.css') ? 'text/css' : 'text/javascript');
       response.end(readFileSync('.' + pathname));
     } else if (['/', '/index.html', '/sw.js', '/docs/', '/docs/index.html', '/docs/sw.js', '/docs/dust.js', '/docs/dashboard-workspace.js', '/docs/dashboard.html', '/dashboard.html'].includes(pathname)) {
       const file = pathname.endsWith('/') ? pathname + 'index.html' : pathname;
@@ -607,4 +621,54 @@ test('dust bags survive lock/resume, offline restart, checkpoint, party changes 
   await board.clock.install({ time: new Date('2026-11-29T17:20:00+03:00') });
   await board.goto(url + '/docs/dashboard.html');
   await board.locator('[data-line="6"]').getByText('Пыль за смену: 31 кг').waitFor();
+});
+
+test('production scoreboard renders register estimates, period controls and fullscreen across viewports', async t => {
+  database = fixture();
+  const base = {
+    event_type: 'PRODUCTION', batch_id: database.batch.id, package_type: 'box',
+    line_number: 6, defect_kg: 0, unit_from: 1, unit_to: 30, delta_boxes_kg: 600, total_good_kg: 600
+  };
+  database.reports = [
+    { ...base, id: 1, created_at: '2026-11-29T04:00:00Z' },
+    { ...base, id: 2, created_at: '2026-11-30T04:00:00Z',
+      unit_from: 31, unit_to: 90, delta_boxes_kg: 1200, total_good_kg: 1200 },
+    { ...base, id: 3, created_at: '2026-11-30T05:30:00Z', event_type: 'SHIFT_CLOSE',
+      delta_boxes_kg: 0, total_good_kg: 0 }
+  ];
+  const context = await browser.newContext({ timezoneId: 'America/Los_Angeles' });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/production-scoreboard-config.mjs', route => route.fulfill({
+    contentType: 'text/javascript',
+    body: "export const verifiedOutput = []; export const lineCalendar = []; export const improvements = [{date: '2026-11-29', label: 'Тестовая отметка'}];"
+  }));
+  await page.clock.install({ time: new Date('2026-11-30T09:00:00Z') });
+  await page.goto(url + '/docs/dashboard.html');
+  await page.waitForFunction(() => document.getElementById('scoreboard-shop').textContent === '0,1');
+  assert.match(await page.locator('#scoreboard-shop-change').innerText(), /\+100/);
+  assert.match(await page.locator('#scoreboard-equipment-change').innerText(), /Нет подтверждённого/);
+  assert.equal(await page.locator('#scoreboard-history').isVisible(), false);
+  assert.equal(await page.locator('#production-scoreboard-slot + #linesGrid').count(), 1);
+  await page.locator('#scoreboard-expand').click();
+  assert.equal(await page.locator('#scoreboard-charts figure').count(), 2);
+  assert.match(await page.locator('#scoreboard-improvements').innerText(), /Тестовая отметка/);
+  assert.equal(await page.locator('.scoreboard-marker').count(), 2);
+  for (const width of [1440, 768, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    assert.equal(await page.locator('#production-scoreboard').evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  }
+  await page.locator('#scoreboard-fullscreen').click();
+  assert.equal(await page.locator('#scoreboard-dialog').isVisible(), true);
+  await page.keyboard.press('Escape');
+  await page.locator('#production-scoreboard-slot #production-scoreboard').waitFor();
+  assert.equal(await page.locator('#scoreboard-history').isVisible(), true);
+  await page.selectOption('#scoreboard-period', 'month');
+  assert.equal(await page.locator('#scoreboard-shop').innerText(), '< 0,01');
+  database.failScoreboardRead = true;
+  await page.locator('#refreshDashboardButton').click();
+  await page.waitForFunction(() => document.getElementById('scoreboard-quality').textContent.includes('Ошибка обновления'));
+  assert.deepEqual(errors, []);
 });

@@ -270,6 +270,8 @@
     .fishbone label:nth-child(-n+2)::after { top: 100%; transform: rotate(-25deg); transform-origin: top; }
     .fishbone label:nth-child(n+3)::after { bottom: 100%; transform: rotate(25deg); transform-origin: bottom; }
 </style>
+  <link rel="stylesheet" href="./production-scoreboard.css">
+  <script type="module" src="./production-scoreboard.mjs"></script>
 </head>
 <body>
 <div id="primatekNotice" class="hidden" role="status" aria-live="polite"><div id="primatekNoticeCard"><div id="primatekNoticeMascot" aria-hidden="true"><img src="https://raw.githubusercontent.com/gurusveta/primatek/main/assets/mascot-neutral.png" alt="Маскот PRIMATEK"></div><div class="min-w-0 flex-1"><div id="primatekNoticeContent"><div id="primatekNoticeMark" aria-hidden="true">✓</div><div id="primatekNoticeTitle">PRIMATEK</div><div id="primatekNoticeText"></div><button id="primatekNoticeClose" onclick="hideNotice()">ПОНЯТНО</button></div></div></div></div>
@@ -325,6 +327,41 @@
         <button onclick="openSupervisorReport()">Отчёт смены</button>
       </div>
     </div>
+    <div id="production-scoreboard-slot">
+      <section id="production-scoreboard" class="scoreboard" aria-labelledby="scoreboard-title">
+        <header class="scoreboard-header">
+          <h2 id="scoreboard-title">Производственное табло</h2>
+          <div class="scoreboard-controls board-actions">
+            <label for="scoreboard-period">Период</label>
+            <select id="scoreboard-period" class="filter-select">
+              <option value="day">Сутки</option>
+              <option value="week">Неделя</option>
+              <option value="month">Месяц</option>
+            </select>
+            <button type="button" class="tab-btn" id="scoreboard-expand" aria-expanded="false" aria-controls="scoreboard-history">Развернуть</button>
+            <button type="button" class="tab-btn" id="scoreboard-fullscreen">На весь экран</button>
+          </div>
+        </header>
+        <p class="scoreboard-note" id="scoreboard-window"></p>
+        <div class="scoreboard-metrics">
+          <article class="summary-card">
+            <h3 class="card-title">Отдача цеха</h3>
+            <p class="scoreboard-reading"><strong id="scoreboard-shop">—</strong> <span>т/ч</span></p>
+            <p class="scoreboard-note" id="scoreboard-shop-change"></p>
+          </article>
+          <article class="summary-card">
+            <h3 class="card-title">Удельная отдача оборудования</h3>
+            <p class="scoreboard-reading"><strong id="scoreboard-equipment">—</strong> <span>кг/машино-час</span></p>
+            <p class="scoreboard-note" id="scoreboard-equipment-change"></p>
+          </article>
+        </div>
+        <p class="scoreboard-note" id="scoreboard-quality" role="status">Загрузка производственных данных…</p>
+        <div id="scoreboard-history" hidden>
+          <div class="scoreboard-metrics" id="scoreboard-charts"></div>
+          <ul class="scoreboard-improvements" id="scoreboard-improvements" hidden></ul>
+        </div>
+      </section>
+    </div>
     <div class="lines-grid" id="linesGrid"></div>
   </section>
   <section id="view-analytics" class="board-stack" hidden></section>
@@ -340,6 +377,8 @@
     <div id="historyResults" class="board-stack" aria-live="polite"></div>
   </section>
 </div>
+
+<dialog id="scoreboard-dialog" aria-labelledby="scoreboard-title"></dialog>
 
 <dialog id="dashboardDialog" class="board-dialog">
   <header class="board-actions">

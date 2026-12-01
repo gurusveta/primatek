@@ -1,0 +1,68 @@
+.scoreboard {
+  background: #293442;
+  border: 1px solid #465568;
+  border-radius: 14px;
+  padding: clamp(12px, 2vw, 22px);
+}
+.scoreboard-header, .scoreboard-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.scoreboard-header { justify-content: space-between; }
+.scoreboard-header h2 { margin: 0; color: #fff; font-size: 19px; }
+.scoreboard-controls label { color: #cbd5e1; font-size: 12px; }
+.scoreboard-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.scoreboard-metrics > * { min-width: 0; }
+.scoreboard-reading { margin: 4px 0; color: #cbd5e1; }
+.scoreboard-reading strong { color: #f8fafc; font-size: clamp(32px, 5vw, 64px); font-weight: 900; }
+.scoreboard-note { color: #becbdc; font-size: 13px; margin: 8px 0; }
+.scoreboard .scoreboard-up { color: #34d399; }
+.scoreboard .scoreboard-down { color: #f87171; }
+.scoreboard-chart {
+  background: #303b4a;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid #334155;
+  border-radius: 12px;
+}
+.scoreboard-chart figcaption { color: #f8fafc; font-size: 14px; font-weight: 800; }
+.scoreboard-plot {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  height: 125px;
+  gap: 3px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  border-bottom: 1px solid #64748b;
+}
+.scoreboard-point { position: relative; display: flex; align-items: end; justify-content: center; }
+.scoreboard-point:focus-visible { outline: 2px solid #fde68a; z-index: 1; }
+.scoreboard-bar { display: block; width: min(72%, 30px); background: #38bdf8; min-height: 2px; border-radius: 3px 3px 0 0; }
+.scoreboard-bar.recorded { background: #818cf8; }
+.scoreboard-gap { color: #becbdc; }
+.scoreboard-marker { position: absolute; top: 0; color: #fbbf24; }
+.scoreboard-axis { display: flex; justify-content: space-between; gap: 6px; }
+.scoreboard-improvements { padding-inline-start: 22px; color: #fbbf24; font-size: 13px; }
+#scoreboard-dialog {
+  box-sizing: border-box;
+  width: 100%; max-width: none;
+  height: 100%; max-height: none;
+  margin: 0; padding: clamp(8px, 3vw, 32px);
+  border: 0;
+  background: #252e3b;
+  color: #f8fafc;
+  overflow: auto;
+}
+#scoreboard-dialog::backdrop { background: #252e3b; }
+#scoreboard-dialog .scoreboard { max-width: 1400px; margin: auto; }
+#scoreboard-dialog .scoreboard-plot { height: clamp(125px, 22vh, 280px); }
+@media (max-width: 620px) {
+  .scoreboard-metrics { grid-template-columns: 1fr; }
+}
