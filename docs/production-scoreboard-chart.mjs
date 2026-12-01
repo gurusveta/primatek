@@ -1,3 +1,5 @@
+import { eventScope } from './production-events.mjs';
+
 const width = 560, height = 220;
 const left = 57, right = 544, top = 36, bottom = 187;
 const svgNS = 'http://www.w3.org/2000/svg';
@@ -69,19 +71,40 @@ export function renderChart(metric, points, markers, period) {
     );
   }
 
+  const markerDetails = html('div', 'scoreboard-event-detail');
+  markerDetails.setAttribute('aria-live', 'polite');
+  const byDay = new Map();
   markers.forEach((marker, index) => {
-    const i = points.findIndex(({ window }) => marker.at >= window.from && marker.at < window.to);
-    if (i < 0) return;
-    const { from, to } = points[i].window;
-    const xx = x(i) + (marker.at - from) / (to - from) * spacing;
-    const group = svg('g', { class: 'scoreboard-marker' });
-    group.append(
-      svg('title', {}, marker.label),
-      svg('line', { x1: xx, x2: xx, y1: top - 8, y2: bottom }),
-      svg('text', { x: xx, y: top - 11, 'text-anchor': 'middle' }, index + 1)
-    );
-    plot.append(group);
+    if (!byDay.has(marker.at)) byDay.set(marker.at, []);
+    byDay.get(marker.at).push({ ...marker, number: index + 1 });
   });
+  for (const [at, dayMarkers] of byDay) {
+    const i = points.findIndex(({ window }) => at >= window.from && at < window.to);
+    if (i < 0) continue;
+    const { from, to } = points[i].window;
+    const xx = x(i) + (at - from) / (to - from) * spacing;
+    const group = svg('g', { class: 'scoreboard-marker' });
+    group.append(svg('line', { x1: xx, x2: xx, y1: top - 8, y2: bottom }));
+    plot.append(group);
+    const numbers = dayMarkers.map(marker => marker.number);
+    const mark = html('button', 'scoreboard-event-button',
+      numbers.length > 1 ? numbers[0] + '–' + numbers.at(-1) : numbers[0]);
+    mark.type = 'button';
+    mark.style.left = (xx / width * 100) + '%';
+    mark.style.top = '9%';
+    mark.setAttribute('aria-label', date.format(at) + ' · ' + dayMarkers.map(marker => marker.label).join(', '));
+    const show = () => {
+      markerDetails.replaceChildren(...dayMarkers.map(marker => {
+        const card = html('article', '');
+        card.append(html('strong', '', marker.number + ' · ' + marker.label),
+          html('p', '', date.format(at) + ' · ' + eventScope(marker.lines)),
+          html('p', '', marker.description));
+        return card;
+      }));
+    };
+    for (const event of ['pointerenter', 'focus', 'click']) mark.addEventListener(event, show);
+    stage.append(mark);
+  }
 
   const last = values.findLastIndex(value => value !== null);
   points.forEach(({ window, result }, i) => {
@@ -99,6 +122,6 @@ export function renderChart(metric, points, markers, period) {
     stage.append(point);
     if (i === last) show();
   });
-  figure.append(stage, reading);
+  figure.append(stage, reading, markerDetails);
   return figure;
 }

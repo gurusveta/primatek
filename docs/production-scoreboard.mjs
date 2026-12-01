@@ -1,5 +1,6 @@
+import { setupProductionEvents } from './production-events.mjs';
 import { renderChart } from './production-scoreboard-chart.mjs';
-import { verifiedOutput, lineCalendar, improvements } from './production-scoreboard-config.mjs';
+import { verifiedOutput, lineCalendar } from './production-scoreboard-config.mjs';
 import { periodWindows, normalizeReports, createScoreboard, percentage, fetchReports } from './production-scoreboard-data.mjs';
 
 const element = id => document.getElementById('scoreboard-' + id);
@@ -19,6 +20,7 @@ const metrics = [
   { key: 'equipment', label: 'Удельная отдача оборудования', unit: 'кг/машино-час' }
 ];
 let snapshot;
+let improvements = [];
 let pending = false;
 let failed = false;
 let rows = new Map();
@@ -200,3 +202,12 @@ function render() {
   list.hidden = markers.length === 0;
   list.replaceChildren(...markers.map((m, i) => make('li', '', (i + 1) + ' · ' + date.format(m.at) + ' · ' + m.label)));
 }
+
+// Keep the journal session separate from the operational dashboard and the operator PIN.
+const journalClient = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+  auth: { storageKey: 'primatek-production-events-auth', detectSessionInUrl: false }
+});
+setupProductionEvents(journalClient, PRIMATEK_LINES, events => {
+  improvements = events;
+  if (snapshot) render();
+});

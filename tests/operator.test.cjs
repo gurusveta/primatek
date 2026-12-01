@@ -38,7 +38,27 @@ const mockSDK = `
         this.table, { filters: this.filters, rows: this.rows, update: this.updateRow, one: this.one, bounds: this.bounds, window: this.window, sort: this.sort, size: this.size, scoreboard: this.scoreboard }).then(resolve, reject);
     }
   }
-  window.supabase = { createClient: () => ({
+  window.supabase = { createClient: (_, __, options) => {
+    const key = options?.auth?.storageKey;
+    let callback;
+    const session = () => key && localStorage.getItem(key) ? {user: {id: localStorage.getItem(key)}} : null;
+    return {
+    auth: {
+      onAuthStateChange(fn) {
+        callback = fn;
+        queueMicrotask(() => fn('INITIAL_SESSION', session()));
+      },
+      async signInWithPassword({email}) {
+        localStorage.setItem(key, email);
+        callback('SIGNED_IN', session());
+        return {};
+      },
+      async signOut() {
+        localStorage.removeItem(key);
+        callback('SIGNED_OUT', null);
+        return {};
+      }
+    },
     from: table => new Query(table),
     rpc: (name, args) => {
       const result = request('rpc', name, args);
@@ -57,7 +77,8 @@ const mockSDK = `
         }
       };
     }
-  }) };
+    };
+  } };
 `;
 
 let browser;
@@ -73,12 +94,36 @@ function fixture(pack = 'box') {
       last_unit: pack === 'box' ? 359 : 0, last_comp1: pack === 'mix' ? 3 : 0,
       last_comp2: pack === 'mix' ? 5 : 0, last_finished: pack === 'mix' ? 2 : 0
     },
-    reports: [], dustBags: new Map(), requests: [], applied: new Set(), loseResponse: false
+    events: [], eventHistory: [], journalRoles: {}, reports: [], dustBags: new Map(), requests: [], applied: new Set(), loseResponse: false
   };
 }
 
 function handleRequest({ method, table, args }) {
   database.requests.push({ method, table, args });
+  if (table === 'production_event_members') {
+    const role = database.journalRoles[args.filters.user_id];
+    return { data: role ? { role } : null };
+  }
+  if (table === 'production_event_history') {
+    return { data: database.eventHistory.filter(version => version.event_id === args.filters.event_id)
+      .sort((a, b) => b.revision - a.revision) };
+  }
+  if (table === 'production_events') {
+    if (database.failEventRead && method === 'select') return { error: { message: 'offline' } };
+    if (database.failEventWrite && method !== 'select') return { error: { message: 'offline' } };
+    if (method === 'select') return { data: database.events.slice().sort((a, b) => b.event_date.localeCompare(a.event_date)) };
+    const now = '2026-11-30T09:00:00Z';
+    const old = database.events.find(row => row.id === args.filters.id && row.revision === args.filters.revision);
+    if (method === 'update' && !old) return { data: null };
+    const row = { archived: false, created_at: now, created_by_name: 'Тестовый редактор',
+      updated_at: now, updated_by_name: 'Тестовый редактор', ...old,
+      ...(method === 'insert' ? args.rows : args.update), revision: (old?.revision ?? 0) + 1 };
+    database.events = [row, ...database.events.filter(event => event.id !== row.id)];
+    database.eventHistory.push({ event_id: row.id, revision: row.revision,
+      action: !old ? 'create' : row.archived ? 'archive' : 'edit', changed_by_name: 'Тестовый редактор',
+      changed_at: now, snapshot: row });
+    return { data: row };
+  }
   if (method === 'insert') {
     if (table === 'batches') {
       database.batch = { id: randomUUID(), opened_at: '2026-11-27T16:00:00Z', ...args.rows[0] };
@@ -176,7 +221,7 @@ before(async () => {
       response.setHeader('content-type', 'image/png');
       response.end(readFileSync('.' + pathname));
     } else if (/^\/docs\/production-scoreboard(?:-data|-config|-chart)?\.mjs$/.test(pathname) ||
-        pathname === '/docs/production-scoreboard.css') {
+        ['/docs/production-scoreboard.css', '/docs/production-events.mjs'].includes(pathname)) {
       response.setHeader('content-type', pathname.endsWith('.css') ? 'text/css' : 'text/javascript');
       response.end(readFileSync('.' + pathname));
     } else if (['/', '/index.html', '/sw.js', '/docs/', '/docs/index.html', '/docs/sw.js', '/docs/dust.js', '/docs/dashboard-workspace.js', '/docs/dashboard.html', '/dashboard.html'].includes(pathname)) {
@@ -653,10 +698,12 @@ test('production scoreboard renders register estimates, period controls and full
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.route('**/production-scoreboard-config.mjs', route => route.fulfill({
-    contentType: 'text/javascript',
-    body: "export const verifiedOutput = []; export const lineCalendar = []; export const improvements = [{date: '2026-11-29', label: 'Тестовая отметка'}];"
-  }));
+  database.journalRoles['reader@example.test'] = 'reader';
+  database.events = [{
+    id: 'existing', event_date: '2026-11-29', title: 'Тестовая отметка',
+    lines: [], description: 'Проверка отметки', category: 'other', archived: false
+  }];
+  await page.addInitScript(() => localStorage.setItem('primatek-production-events-auth', 'reader@example.test'));
   await page.clock.install({ time: new Date('2026-11-30T09:00:00Z') });
   await page.goto(url + '/docs/dashboard.html');
   await page.waitForFunction(() => document.getElementById('scoreboard-shop').textContent === '0,1');
@@ -671,6 +718,7 @@ test('production scoreboard renders register estimates, period controls and full
   assert.equal(await page.locator('#production-scoreboard-slot + #linesGrid').count(), 1);
   await page.locator('#scoreboard-expand').click();
   assert.equal(await page.locator('#scoreboard-charts figure').count(), 2);
+  await page.locator('#scoreboard-improvements').getByText(/Тестовая отметка/).waitFor();
   assert.match(await page.locator('#scoreboard-improvements').innerText(), /Тестовая отметка/);
   assert.equal(await page.locator('.scoreboard-marker').count(), 2);
   const shop = page.locator('#scoreboard-charts figure').first();
@@ -773,4 +821,129 @@ test('scoreboard polls new IDs, reconciles late commits and edits, and recovers 
   database.reports = database.reports.filter(row => row.id !== 1);
   await page.clock.fastForward(15 * 60 * 1000);
   await expectShop('0,1');
+});
+
+test('production changes journal creates, filters, edits and archives with isolated accounts', async t => {
+  database = fixture();
+  database.journalRoles['editor@example.test'] = 'editor';
+  database.journalRoles['reader@example.test'] = 'reader';
+  database.reports = [26, 27, 28, 29, 30].map((day, i) => ({
+    id: i + 1, created_at: '2026-11-' + day + 'T04:00:00Z', event_type: 'PRODUCTION',
+    batch_id: 'demo-' + i, package_type: 'box', line_number: 6, defect_kg: 0,
+    unit_from: 1, unit_to: 500 + i * 50, delta_boxes_kg: 10000 + i * 1000, total_good_kg: 10000 + i * 1000
+  }));
+  const context = await browser.newContext({ locale: 'ru-RU', viewport: { width: 1440, height: 900 } });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('dialog', dialog => dialog.accept());
+  await page.clock.install({ time: new Date('2026-11-30T09:00:00Z') });
+  await page.goto(url + '/docs/dashboard.html');
+  await page.locator('#scoreboard-period').waitFor();
+  await page.locator('#production-event-add').click();
+  const login = page.locator('#production-event-login');
+  const dialog = page.locator('#production-event-dialog');
+  const form = page.locator('#production-event-form');
+  const list = page.locator('#production-event-list');
+  async function signIn(email) {
+    await login.getByLabel('Рабочий email').fill(email);
+    await login.getByLabel('Пароль').fill('isolated-test-password');
+    await login.getByRole('button').click();
+  }
+  await signIn('editor@example.test');
+  await form.waitFor();
+  await form.getByLabel('Дата внедрения').fill('2026-11-29');
+  await form.getByLabel('Категория').selectOption('organization');
+  await form.getByLabel('Название').fill('Cleaning Team');
+  await form.getByLabel('Выбранные линии').check();
+  await form.getByLabel('№ 5', { exact: true }).check();
+  await form.getByLabel('№ 6', { exact: true }).check();
+  await form.getByLabel('Описание').fill('Демонстрационное событие. Выделенная команда выполняет чистку линий.');
+  await form.getByLabel('Ожидаемый результат').fill('Сократить время подготовки линий.');
+  const capture = process.env.PRIMATEK_EVENTS_SCREENSHOTS;
+  if (capture) await dialog.screenshot({path: capture + '/production-events-form.png'});
+  await form.getByRole('button', { name: 'Сохранить' }).click();
+  await list.getByRole('heading', { name: 'Cleaning Team' }).waitFor();
+  assert.deepEqual(database.events[0].lines, [5, 6]);
+
+  await page.locator('#production-event-list-add').click();
+  await form.getByLabel('Дата внедрения').fill('2026-11-29');
+  await form.getByLabel('Категория').selectOption('technology');
+  await form.getByLabel('Название').fill('Демонстрационная настройка');
+  await form.getByLabel('Описание').fill('Проверка второго события за одну дату.');
+  await form.getByRole('button', { name: 'Сохранить' }).click();
+  await list.getByRole('heading', { name: 'Демонстрационная настройка' }).waitFor();
+  await page.locator('#production-event-category').selectOption('organization');
+  assert.equal(await list.locator('article').count(), 1);
+  await page.locator('#production-event-line').selectOption('13');
+  assert.equal(await list.locator('article').count(), 0);
+  await page.locator('#production-event-line').selectOption('6');
+  assert.equal(await list.locator('article').count(), 1);
+  await page.locator('#production-event-from').fill('2026-11-30');
+  assert.equal(await list.locator('article').count(), 0);
+  await page.locator('#production-event-from').fill('');
+
+  await list.getByRole('button', {name: 'Редактировать'}).click();
+  await form.getByLabel('Название').fill('Cleaning Team · линии 5 и 6');
+  database.failEventWrite = true;
+  await form.getByRole('button', {name: 'Сохранить'}).click();
+  await dialog.getByText('Не удалось подтвердить сохранение.', {exact: false}).waitFor();
+  assert.equal(await form.getByLabel('Название').inputValue(), 'Cleaning Team · линии 5 и 6');
+  database.failEventWrite = false;
+  await form.getByRole('button', {name: 'Сохранить'}).click();
+  await list.getByRole('heading', {name: /Cleaning Team/}).waitFor();
+
+  await page.locator('#production-event-close').click();
+  await page.reload();
+  await page.locator('#scoreboard-fullscreen').click();
+  await page.locator('#scoreboard-dialog[open]').waitFor();
+  const markers = page.locator('.scoreboard-event-button');
+  for (const period of ['day', 'week', 'month']) {
+    await page.locator('#scoreboard-period').selectOption(period);
+    await markers.first().waitFor();
+    assert.equal(await markers.count(), 2);
+    assert.equal(await markers.first().innerText(), '1–2');
+  }
+  await page.locator('#scoreboard-period').selectOption('day');
+  await markers.first().hover();
+  await page.getByText('Демонстрационное событие.', {exact: false}).first().waitFor();
+  await markers.last().click();
+  assert.match(await page.locator('.scoreboard-event-detail').last().innerText(), /Линии № 5, 6/);
+  assert.ok(await page.locator('#scoreboard-charts .scoreboard-line.recorded').count());
+  if (capture) await page.screenshot({path: capture + '/production-events-charts.png'});
+  database.failEventRead = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.locator('#production-event-status').waitFor();
+  assert.equal(await markers.count(), 2);
+  database.failEventRead = false;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.locator('#production-event-status').waitFor({state: 'hidden'});
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator('#production-event-journal').click();
+  await list.getByRole('heading', {name: /Cleaning Team/}).waitFor();
+  assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
+  const cleaning = list.locator('article').filter({ hasText: 'Cleaning Team' });
+  await cleaning.getByRole('button', {name: 'Архивировать'}).click();
+  await cleaning.getByText('В архиве', {exact: false}).waitFor();
+  await cleaning.getByText('История изменений').click();
+  await cleaning.getByText('Архивировано', {exact: false}).waitFor();
+  if (capture) {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await dialog.screenshot({path: capture + '/production-events-journal.png'});
+  }
+  await page.locator('#production-event-close').click();
+  assert.match(await markers.first().getAttribute('aria-label'), /Демонстрационная настройка/);
+  assert.doesNotMatch(await markers.first().getAttribute('aria-label'), /Cleaning Team/);
+
+  await page.locator('#production-event-journal').click();
+  await page.locator('#production-event-signout').click();
+  await signIn('reader@example.test');
+  await list.getByRole('heading', {name: 'Демонстрационная настройка'}).waitFor();
+  assert.equal(await list.getByRole('button', {name: 'Редактировать'}).count(), 0);
+  assert.equal(await list.getByRole('button', {name: 'Архивировать'}).count(), 0);
+  await page.locator('#production-event-close').click();
+  await page.locator('#production-event-add').click();
+  await dialog.getByText('У вас есть доступ только для просмотра.').waitFor();
+  assert.deepEqual(errors, []);
 });
