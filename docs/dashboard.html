@@ -587,10 +587,15 @@ function getMascotAsset(message, kind) {
 
   function setupRealtime() {
     client.channel('schema-db-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'shift_reports' }, () => loadDashboardData())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'shift_reports' }, reportChange => {
+        window.dispatchEvent(new CustomEvent('primatek-report-change', { detail: reportChange }));
+        loadDashboardData();
+      })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'batches' }, () => loadDashboardData())
       .on('postgres_changes', { event: '*', schema: 'public', table: 'shift_plans' }, () => loadDashboardData())
-      .subscribe();
+      .subscribe(status => {
+        if (status === 'SUBSCRIBED') window.dispatchEvent(new Event('primatek-reports-subscribed'));
+      });
   }
 
   function inReportPeriod(report, period) {

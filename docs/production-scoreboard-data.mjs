@@ -32,19 +32,45 @@ function number(value) {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
+const operationFields = ['event_type', 'batch_id', 'line_number', 'shift_key', 'package_type'];
+const quantities = [
+  'delta_boxes_kg', 'delta_finished_kg', 'delta_comp1_kg', 'delta_comp2_kg',
+  'unit_from', 'unit_to', 'finished_to', 'comp1_to', 'comp2_to', 'defect_kg',
+  'defect_boxes', 'total_good_kg', 'chips_kg'
+];
+
+function operationSignature(row) {
+  return JSON.stringify([
+    ...operationFields.map(field => row[field] ?? null),
+    ...quantities.map(field => number(row[field]) ?? row[field] ?? null)
+  ]);
+}
+
 // Нормализуем журнал целиком, чтобы повторы на границе выбранного периода
 // не превратились в новый выпуск. Массу пересекающихся, но разных диапазонов
 // нельзя вычислить однозначно: оба исключаются из оценки.
 export function normalizeReports(reports) {
   const entries = [];
   const byBatch = new Map();
-  const operations = new Set();
+  const operations = new Map();
+  for (const row of reports) {
+    if (!row.operation_id || !eventTypes.includes(row.event_type)) continue;
+    const signature = operationSignature(row);
+    const operation = operations.get(row.operation_id);
+    if (!operation) operations.set(row.operation_id, { signature, conflict: false, counted: false });
+    else if (operation.signature !== signature) operation.conflict = true;
+  }
   for (const row of reports) {
     if (!eventTypes.includes(row.event_type)) continue;
     const at = Date.parse(row.created_at);
     if (!Number.isFinite(at)) continue;
-    if (row.operation_id && operations.has(row.operation_id)) continue;
-    if (row.operation_id) operations.add(row.operation_id);
+    const operation = operations.get(row.operation_id);
+    if (operation?.conflict) {
+      entries.push({ at, kg: null, operationConflict: true });
+      continue;
+    }
+    if (operation?.counted) continue;
+    if (operation) operation.counted = true;
 
     if (row.package_type === 'chip') continue;
     const mix = row.package_type === 'mix';
@@ -131,7 +157,8 @@ export function createScoreboard(entries, verifiedOutput, lineCalendar) {
       equipment: kg !== null && machineHours > 0 ? kg / machineHours : null,
       machineHours,
       quality: confirmed !== null ? 'verified' : kg !== null ? 'recorded' : 'missing',
-      excluded: recorded.length - accepted.length
+      excluded: recorded.length - accepted.length,
+      operationConflicts: recorded.filter(r => r.operationConflict).length
     };
   };
 }
@@ -143,26 +170,40 @@ export function percentage(current, previous, metric) {
   return (a - b) / b * 100;
 }
 
-export async function fetchReports(client, until, pageSize = 500) {
-  const columns = 'id,created_at,event_type,batch_id,operation_id,package_type,delta_boxes_kg,delta_finished_kg,unit_from,unit_to,finished_to,defect_kg,total_good_kg,chips_kg';
+const columns = ['id', 'created_at', 'operation_id', ...operationFields, ...quantities].join(',');
+
+export async function fetchReports(client, { after = null, changedIds = [], pageSize = 500 } = {}) {
   const signal = AbortSignal.timeout(12000);
-  const cutoff = new Date(until).toISOString();
-  const base = () => client.from('shift_reports').select(columns)
-    .in('event_type', eventTypes).lt('created_at', cutoff).abortSignal(signal);
-  const { data: last, error: lastError } = await base().order('id', { ascending: false }).limit(1);
+  const base = (fields = columns) => client.from('shift_reports').select(fields)
+    .in('event_type', eventTypes).abortSignal(signal);
+  let latest = base('id').order('id', { ascending: false }).limit(1);
+  if (after !== null) latest = latest.gt('id', after);
+  const { data: last, error: lastError } = await latest;
   if (lastError) throw lastError;
-  if (!last.length) return [];
-  const lastId = last[0].id;
+  const lastId = last[0]?.id ?? after;
   const rows = [];
-  let cursor = null;
-  while (true) {
-    let query = base().lte('id', lastId).order('id', { ascending: true }).limit(pageSize);
-    if (cursor !== null) query = query.gt('id', cursor);
-    const { data, error } = await query;
-    if (error) throw error;
-    if (!data.length) return rows;
-    rows.push(...data);
-    cursor = data.at(-1).id;
-    if (cursor === lastId) return rows;
+  if (last.length) {
+    let cursor = after;
+    while (true) {
+      let query = base().lte('id', lastId).order('id', { ascending: true }).limit(pageSize);
+      if (cursor !== null) query = query.gt('id', cursor);
+      const { data, error } = await query;
+      if (error) throw error;
+      if (!data.length) break;
+      rows.push(...data);
+      cursor = data.at(-1).id;
+      if (cursor === lastId) break;
+    }
   }
+
+  // Realtime сообщает ключ. Перечитываем запись с теми же правами, что и при опросе.
+  // Отсутствие ключа в результате означает удаление или выход из списка событий.
+  const changedRows = [];
+  for (let offset = 0; offset < changedIds.length; offset += 100) {
+    const ids = changedIds.slice(offset, offset + 100);
+    const { data, error } = await base().in('id', ids);
+    if (error) throw error;
+    changedRows.push(...data);
+  }
+  return { rows, lastId, changedRows };
 }

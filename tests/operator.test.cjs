@@ -17,7 +17,7 @@ const mockSDK = `
   }
   class Query {
     constructor(table) { this.table = table; this.filters = {}; }
-    select(columns) { this.scoreboard = columns?.startsWith('id,created_at,event_type,batch_id,operation_id'); return this; }
+    select(columns) { this.scoreboard = this.table === 'shift_reports' && (columns === 'id' || columns?.startsWith('id,created_at,operation_id')); return this; }
     eq(key, value) { this.filters[key] = value; return this; }
     is(key, value) { return this.eq(key, value); }
     in(key, values) { this.filters[key] = values; return this; }
@@ -45,7 +45,18 @@ const mockSDK = `
       result.abortSignal = () => result;
       return result;
     },
-    channel() { return { on() { return this; }, subscribe() { return this; } }; }
+    channel() {
+      return {
+        on(_, filter, callback) {
+          if (filter.table === 'shift_reports') window.emitReportChange = callback;
+          return this;
+        },
+        subscribe(callback) {
+          if (callback) window.emitRealtimeStatus = callback;
+          return this;
+        }
+      };
+    }
   }) };
 `;
 
@@ -671,4 +682,76 @@ test('production scoreboard renders register estimates, period controls and full
   await page.locator('#refreshDashboardButton').click();
   await page.waitForFunction(() => document.getElementById('scoreboard-quality').textContent.includes('Ошибка обновления'));
   assert.deepEqual(errors, []);
+});
+
+test('scoreboard polls new IDs, reconciles late commits and edits, and recovers after a failed refresh', async t => {
+  database = fixture();
+  const base = {
+    created_at: '2026-11-30T04:00:00Z', event_type: 'PRODUCTION',
+    batch_id: database.batch.id, package_type: 'box', line_number: 6, defect_kg: 0,
+    unit_from: 1, unit_to: 60, delta_boxes_kg: 1200, total_good_kg: 1200
+  };
+  database.reports = [{ ...base, id: 2, operation_id: 'first' }];
+  const context = await browser.newContext();
+  t.after(() => context.close());
+  const page = await context.newPage();
+  const now = new Date('2026-11-30T09:00:00Z');
+  await page.clock.install({ time: now });
+  await page.goto(url + '/docs/dashboard.html');
+  const expectShop = value => page.waitForFunction(value =>
+    document.getElementById('scoreboard-shop').textContent === value, value);
+  const emit = change => page.evaluate(change => window.emitReportChange(change), change);
+  const tick = () => page.clock.fastForward(30000);
+  await expectShop('0,1');
+
+  database.requests.length = 0;
+  database.reports.push({
+    ...base, id: 4, created_at: '2026-11-30T02:00:00Z', unit_from: 61, unit_to: 120
+  });
+  await tick();
+  await expectShop('0,2');
+  const polls = database.requests.filter(request => request.args.scoreboard);
+  assert.ok(polls.length >= 2 && polls.every(({ args }) =>
+    args.bounds.some(([key, op, id]) => key === 'id' && op === 'gt' && id === 2)));
+
+  database.reports.push({ ...base, id: 1, batch_id: 'late' });
+  await emit({ eventType: 'INSERT', new: { id: 1 }, old: {} });
+  await tick();
+  await expectShop('0,3');
+
+  database.requests.length = 0;
+  database.reports[1].operation_id = 'first';
+  await emit({ eventType: 'UPDATE', new: { id: 4 }, old: { id: 4 } });
+  await tick();
+  await expectShop('0,1');
+  assert.match(await page.locator('#scoreboard-quality').innerText(), /конфликтом идентификатора операции: 2/);
+  const correctionReads = database.requests.filter(request => request.args.scoreboard);
+  assert.ok(correctionReads.some(({ args }) => args.filters.id?.[0] === 4));
+  assert.ok(correctionReads.every(({ args }) => args.filters.id ||
+    args.bounds.some(([key, op, id]) => key === 'id' && op === 'gt' && id === 4)));
+
+  database.reports = database.reports.filter(row => row.id !== 4);
+  await emit({ eventType: 'DELETE', new: {}, old: { id: 4 } });
+  await tick();
+  await expectShop('0,2');
+  assert.doesNotMatch(await page.locator('#scoreboard-quality').innerText(), /конфликтом/);
+
+  database.failScoreboardRead = true;
+  await tick();
+  await page.waitForFunction(() => document.getElementById('scoreboard-quality').textContent.includes('Ошибка обновления'));
+  assert.equal(await page.locator('#scoreboard-shop').innerText(), '0,2');
+
+  database.reports = database.reports.filter(row => row.id !== 1);
+  database.failScoreboardRead = false;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expectShop('0,1');
+  assert.doesNotMatch(await page.locator('#scoreboard-quality').innerText(), /Ошибка обновления/);
+
+  database.reports.push({ ...base, id: 1, batch_id: 'late' });
+  await page.evaluate(() => window.emitRealtimeStatus('SUBSCRIBED'));
+  await expectShop('0,2');
+
+  database.reports = database.reports.filter(row => row.id !== 1);
+  await page.clock.fastForward(15 * 60 * 1000);
+  await expectShop('0,1');
 });

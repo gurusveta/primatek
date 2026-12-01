@@ -20,6 +20,14 @@ const metrics = [
 let snapshot;
 let pending = false;
 let failed = false;
+let rows = new Map();
+let lastId = null;
+let lastFull = null;
+let fullRequested = false;
+let subscribed = false;
+let changedIds = new Set();
+const refreshInterval = 30000;
+const reconciliationInterval = 15 * 60 * 1000;
 
 function syncMode() {
   const expanded = expand.getAttribute('aria-expanded') === 'true';
@@ -56,23 +64,56 @@ window.addEventListener('load', () => {
   void refresh();
   setInterval(() => {
     if (!document.hidden) void refresh();
-  }, 30000);
+  }, refreshInterval);
 });
+window.addEventListener('online', reconcile);
+window.addEventListener('primatek-reports-subscribed', () => {
+  if (subscribed || snapshot) reconcile();
+  subscribed = true;
+});
+window.addEventListener('primatek-report-change', ({ detail }) => {
+  for (const id of [detail.old?.id, detail.new?.id]) {
+    if (id != null) changedIds.add(id);
+  }
+});
+
+function reconcile() {
+  fullRequested = true;
+  void refresh();
+}
 
 async function refresh() {
   if (pending) return;
   pending = true;
   const now = Date.now();
+  const full = fullRequested || lastFull === null || now - lastFull >= reconciliationInterval;
+  fullRequested = false;
+  const changed = [...changedIds];
+  changedIds = new Set();
   try {
-    snapshot = { now, entries: normalizeReports(await fetchReports(client, now)) };
+    const update = await fetchReports(client, { after: full ? null : lastId, changedIds: changed });
+    const next = full ? new Map() : new Map(rows);
+    for (const row of update.rows) next.set(String(row.id), row);
+    for (const id of changed) next.delete(String(id));
+    for (const row of update.changedRows) next.set(String(row.id), row);
+    const visibleReports = [...next.values()]
+      .filter(row => Date.parse(row.created_at) < now)
+      .sort((a, b) => a.id - b.id);
+    snapshot = { now, entries: normalizeReports(visibleReports) };
+    rows = next;
+    lastId = update.lastId;
+    if (full) lastFull = now;
     failed = false;
   } catch (error) {
+    for (const id of changed) changedIds.add(id);
+    lastFull = null;
     console.error('Ошибка загрузки производственного табло', error);
     failed = true;
   } finally {
     pending = false;
     period.disabled = false;
     render();
+    if (fullRequested) void refresh();
   }
 }
 
@@ -162,7 +203,8 @@ function render() {
   element('quality').textContent = [
     failed ? 'Ошибка обновления. Показаны данные последней успешной загрузки.' : '',
     notes[currentResult.quality],
-    currentResult.quality !== 'verified' && currentResult.excluded ? 'Неоднозначных записей исключено: ' + currentResult.excluded + '.' : ''
+    currentResult.quality !== 'verified' && currentResult.excluded ? 'Неоднозначных записей исключено: ' + currentResult.excluded + '.' : '',
+    currentResult.operationConflicts ? 'Записей с конфликтом идентификатора операции: ' + currentResult.operationConflicts + '.' : ''
   ].filter(Boolean).join(' ');
 
   const markers = improvements.map(m => ({ ...m, at: Date.parse(m.date + 'T00:00:00+03:00') }))

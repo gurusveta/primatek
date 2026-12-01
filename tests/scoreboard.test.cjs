@@ -38,7 +38,7 @@ test('приросты закрытия, повтор операции и пов
   const { normalizeReports, createScoreboard } = await data;
   const entries = normalizeReports([
     report({ operation_id: 'first' }),
-    report({ operation_id: 'first', unit_from: 10, unit_to: 11 }),
+    report({ operation_id: 'first', created_at: end, delta_boxes_kg: '40' }),
     report({ event_type: 'SHIFT_CLOSE', created_at: end }),
     report({ event_type: 'SHIFT_CLOSE', delta_boxes_kg: 0, total_good_kg: 0, unit_from: null }),
     report({ event_type: 'PARTY_CLOSE', unit_from: 3, unit_to: 3, delta_boxes_kg: 5, total_good_kg: 5 })
@@ -48,6 +48,32 @@ test('приросты закрытия, повтор операции и пов
   assert.equal(resultFor(window).shop, 45 / 1000 / 24);
   assert.equal(resultFor(window).equipment, null);
   assert.equal(resultFor({ from: Date.parse(end), to: Date.parse(end) + 3600000 }).shop, null);
+});
+
+test('конфликт операции исключает все версии и учитывается в каждом затронутом периоде', async () => {
+  const { normalizeReports, createScoreboard } = await data;
+  for (const change of [
+    { unit_from: 10, unit_to: 11 }, { batch_id: 'other' }, { delta_boxes_kg: 50 },
+    { defect_kg: 20 }, { event_type: 'SHIFT_CLOSE' }, { line_number: 5 },
+    { shift_key: '2026-11-29|НОЧЬ' }, { delta_comp1_kg: 20 }
+  ]) {
+    const rows = [
+      report({ operation_id: 'same' }),
+      report({ operation_id: 'same' }),
+      report({ operation_id: 'same', created_at: end, ...change }),
+      report({ batch_id: 'independent' })
+    ];
+    for (const order of [rows, [...rows].reverse()]) {
+      const resultFor = createScoreboard(normalizeReports(order), [], []);
+      const first = resultFor(window);
+      assert.equal(first.operationConflicts, 2);
+      assert.equal(first.excluded, 2);
+      assert.equal(first.shop, 40 / 1000 / 24);
+      const later = resultFor({ from: window.to, to: window.to + 3600000 });
+      assert.equal(later.operationConflicts, 1);
+      assert.equal(later.shop, null);
+    }
+  }
 });
 
 test('полукомпоненты исключаются, а неоднозначные записи отмечаются', async () => {
@@ -110,19 +136,25 @@ test('журнал читается до верхней границы с паг
   const client = {
     from: table => {
       assert.equal(table, 'shift_reports');
-      let ascending, cursor = 0, max = Infinity;
+      let ascending, ids, cursor = 0, max = Infinity;
       return {
-        select() { return this; }, in() { return this; }, lt() { return this; },
+        select() { return this; },
+        in(key, values) { if (key === 'id') ids = values; return this; },
         abortSignal() { return this; }, limit() { return this; },
         order(_, options) { ascending = options.ascending; return this; },
         lte(_, id) { max = id; return this; },
         gt(_, id) { cursor = id; return this; },
         then(done) {
+          if (ids) return Promise.resolve({ data: rows.filter(r => ids.includes(r.id)) }).then(done);
           const visible = rows.filter(r => r.id > cursor && r.id <= max);
           return Promise.resolve({ data: ascending ? visible.slice(0, 1) : visible.slice(-1) }).then(done);
         }
       };
     }
   };
-  assert.deepEqual(await fetchReports(client, window.to), rows);
+  assert.deepEqual(await fetchReports(client), { rows, lastId: 9, changedRows: [] });
+  assert.deepEqual(await fetchReports(client, { after: 4, changedIds: [1, 2] }),
+    { rows: [rows[2]], lastId: 9, changedRows: [rows[0]] });
+  assert.deepEqual(await fetchReports(client, { after: 9 }),
+    { rows: [], lastId: 9, changedRows: [] });
 });
