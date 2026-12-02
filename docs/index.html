@@ -173,7 +173,7 @@
         <div class="text-xl font-black text-[#34d399]" id="statMoney">0 ₽</div>
       </div>
     </div>
-    <div class="text-[11px] text-[#8fa0c2] text-center mt-2" id="premiumLeftText">Расчёт: произведённые килограммы × 0,5 ₽</div>
+    <div class="text-[11px] text-[#8fa0c2] text-center mt-2" id="premiumLeftText"></div>
   </div>
 
   <!-- ПРОГРЕСС ПЛАНА ЛИНИИ -->
@@ -432,7 +432,10 @@
 const SUPABASE_URL = "https://oqhrzruxubqthqyxmdcg.supabase.co";
 const SUPABASE_KEY = "sb_publishable_m5YmzYjW1BpotrbaRpCdgA__kYvilf3";
 const PRIMATEK_LINES = [1, 2, 4, 5, 6, 7, 14, 15];
-const EARNING_RATE = 0.5;
+const LEGACY_EARNING_RATE = 0.5;
+function shiftEarningRate() {
+  return local.earningRate ?? LEGACY_EARNING_RATE;
+}
 const UNIT_WEIGHT = 20;
 const COMP_NAMES = { comp1: '1 п/ф', comp2: '2 п/ф', finished: 'Готовая краска' };
 
@@ -899,6 +902,7 @@ async function acceptHandover() {
     }
 
     local.shiftAccepted = true;
+    local.earningRate = [2, 4].includes(Number(local.line)) ? 1.5 : LEGACY_EARNING_RATE;
     local.cachedBatch = batch;
     local.unitDrafts = {};
     local.closeDrafts = {};
@@ -907,6 +911,7 @@ async function acceptHandover() {
     local.defects = [];
     local.dust = [];
     local.confirmedKg = 0;
+    local.confirmedMix = {};
     saveLocal();
     enterWorkMode();
     loadPlanFromCloud();
@@ -977,9 +982,11 @@ async function restoreMySession() {
       ['PRODUCTION', 'PARTY_CLOSE', 'SHIFT_CLOSE'].includes(report.event_type)
         ? total + (Number(report.total_good_kg) || 0) : total, 0);
     local.confirmedKg = myDeltaKg;
+    local.confirmedMix = rows.reduce(addMixOutput, {});
     saveLocal();
     onUnitInput();
-  } catch(e){ console.error(e); }
+    return true;
+  } catch(e){ console.error(e); return false; }
 }
 
 function updateCompactBar() {
@@ -1285,20 +1292,19 @@ function getCurrentInputValue() {
 
 let myDeltaKg = 0; // подтверждённые сервером кг за мою смену
 
-function pendingDelta(key = batch?.package_type === 'mix' ? activeComp : 'unit', forHandover = false) {
+function pendingDelta(key = batch?.package_type === 'mix' ? activeComp : 'unit') {
   const empty = { kg: 0, count: 0, from: 0, to: 0 };
   if (!batch || !sentSnapshot) return empty;
   const currentKey = batch.package_type === 'mix' ? activeComp : 'unit';
-  const entered = key === currentKey ? getCurrentInputValue() : draftNumber(key);
-  const val = forHandover ? Math.max(entered, closeDraftValue(CLOSE_NUMBER_FIELDS[key])) : entered;
+  const val = key === currentKey ? getCurrentInputValue() : draftNumber(key);
   const base = personalStartBase(key, sentSnapshot);
   if (val <= base) return empty;
   return { kg: (val - base) * UNIT_WEIGHT, count: val - base, from: base + 1, to: val };
 }
 
-function pendingKg(forHandover = false) {
+function pendingKg() {
   const keys = batch?.package_type === 'mix' ? ['comp1', 'comp2', 'finished'] : ['unit'];
-  return keys.reduce((total, key) => total + pendingDelta(key, forHandover).kg, 0);
+  return keys.reduce((total, key) => total + pendingDelta(key).kg, 0);
 }
 
 function onUnitInput(recordDraft = false) {
@@ -1331,42 +1337,21 @@ function renderMixCounters() {
   }).join('');
 }
 
-function myKgForDisplay(forHandover = false) {
+function myKgForDisplay() {
   const defectKg = local.defects.reduce((s,d)=>s+d.kg,0);
-  return myDeltaKg + Math.max(0, pendingKg(forHandover) - defectKg);
+  return myDeltaKg + Math.max(0, pendingKg() - defectKg);
 }
 
 function calculateProduction() {
   const goodKg = myKgForDisplay();
-  const incentive = goodKg * EARNING_RATE;
+  const incentive = goodKg * shiftEarningRate();
   document.getElementById('statMoney').innerText = Math.round(incentive * 100) / 100 + ' ₽';
   document.getElementById('statDonePlan').innerText = goodKg.toLocaleString('ru-RU') + ' кг';
-  document.getElementById('premiumLeftText').innerText = 'Стимулирующие выплаты: ' + goodKg.toLocaleString('ru-RU') + ' кг × 0,5 ₽';
+  document.getElementById('premiumLeftText').innerText = goodKg.toLocaleString('ru-RU') + ' ' + weightUnit() + ' × ' + formatEarning(shiftEarningRate()) + ' ₽';
 
 }
 
-// ===== Отправка дельты (PRODUCTION / PARTY_CLOSE / SHIFT_CLOSE) =====
-async function pushDelta(eventType, closeOpts = null) {
-  if (!local.shiftAccepted || refreshingWork) return false;
-  if (local.pendingProduction) {
-    if (local.pendingProduction.report.event_type !== eventType) {
-      showNotice('Данные ожидают подтверждения. Повторите предыдущую отправку.', 'warning');
-      return false;
-    }
-    return resolvePendingProduction();
-  }
-  if (!batch && eventType !== 'SHIFT_CLOSE') { showNotice('Нет открытой партии'); return false; }
-  if (!navigator.onLine || !batchVerified) {
-    showNotice('Проверьте соединение.', 'warning');
-    return false;
-  }
-  const si = getReportPeriod();
-  const defectKg = local.defects.reduce((s,d)=>s+d.kg,0);
-  if (eventType === 'SHIFT_CLOSE' && !await confirmShiftDust()) {
-    showNotice('Не удалось синхронизировать мешки. Проверьте соединение.', 'warning');
-    return false;
-  }
-
+function productionDelta(eventType, closeOpts) {
   // целевые номера: из полей ввода (или из модалки закрытия)
   let target = batch ? snapshotOf(batch) : {last_unit:0,last_comp1:0,last_comp2:0,last_finished:0};
   if (closeOpts) {
@@ -1397,6 +1382,63 @@ async function pushDelta(eventType, closeOpts = null) {
         dBox = dBox - UNIT_WEIGHT + closeOpts.lastWeight;
     }
   }
+  return { target, snap, dComp1, dComp2, dFin, dBox };
+}
+
+function addMixOutput(totals, report) {
+  if (!['PRODUCTION', 'PARTY_CLOSE', 'SHIFT_CLOSE'].includes(report.event_type) || report.package_type !== 'mix') return totals;
+  totals.comp1_kg = (totals.comp1_kg || 0) + (Number(report.delta_comp1_kg) || 0);
+  totals.comp2_kg = (totals.comp2_kg || 0) + (Number(report.delta_comp2_kg) || 0);
+  totals.finished_kg = (totals.finished_kg || 0) + (Number(report.delta_finished_kg) || 0);
+  return totals;
+}
+
+function weightUnit() {
+  return getPrimatekLanguage() === 'uz' ? 'kg' : 'кг';
+}
+
+function formatEarning(value) {
+  return value.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function buildShiftSummary(report) {
+  const personalKg = myDeltaKg + report.total_good_kg;
+  const rate = shiftEarningRate();
+  return {
+    ...addMixOutput({ ...local.confirmedMix }, report),
+    personal_kg: personalKg, rate_rub_per_kg: rate,
+    payment_rub: Math.round(personalKg * rate * 100) / 100,
+    dust_kg: shiftDustGrams() / 1000
+  };
+}
+
+// ===== Отправка дельты (PRODUCTION / PARTY_CLOSE / SHIFT_CLOSE) =====
+async function pushDelta(eventType, closeOpts = null) {
+  if (!local.shiftAccepted || refreshingWork) return false;
+  if (local.pendingProduction) {
+    if (local.pendingProduction.report.event_type !== eventType) {
+      showNotice('Данные ожидают подтверждения. Повторите предыдущую отправку.', 'warning');
+      return false;
+    }
+    return resolvePendingProduction();
+  }
+  if (!batch && eventType !== 'SHIFT_CLOSE') { showNotice('Нет открытой партии'); return false; }
+  if (!navigator.onLine || !batchVerified) {
+    showNotice('Проверьте соединение.', 'warning');
+    return false;
+  }
+  if (eventType === 'SHIFT_CLOSE' && !await restoreMySession()) {
+    showNotice('Не удалось загрузить итоги смены. Проверьте соединение.', 'warning');
+    return false;
+  }
+  const si = getReportPeriod();
+  const defectKg = local.defects.reduce((s,d)=>s+d.kg,0);
+  if (eventType === 'SHIFT_CLOSE' && !await confirmShiftDust()) {
+    showNotice('Не удалось синхронизировать мешки. Проверьте соединение.', 'warning');
+    return false;
+  }
+
+  const { target, snap, dComp1, dComp2, dFin, dBox } = productionDelta(eventType, closeOpts);
   const deltaKg = dComp1+dComp2+dFin+dBox;
   const goodDelta = Math.max(0, deltaKg - defectKg);
 
@@ -1413,11 +1455,16 @@ async function pushDelta(eventType, closeOpts = null) {
     finished_to: batch&&batch.package_type==='mix'?target.last_finished:null,
     unit_from: batch&&batch.package_type==='box'&&target.last_unit>Math.max(snap.last_unit||0, personalStartBase('unit', snap))?Math.max(snap.last_unit||0, personalStartBase('unit', snap))+1:null,
     unit_to: batch&&batch.package_type==='box'?target.last_unit:null,
-    total_good_kg: goodDelta,
+    total_good_kg: goodDelta, earning_rate: local.earningRate ?? null,
     chips_kg: dComp1+dComp2,
     defect_kg: defectKg, defect_boxes: local.defects.reduce((s,d)=>s+d.count,0),
     dust_kg: 0, plan_kg: local.planKey === si.key && local.planLine === local.line && local.planKg > 0 ? local.planKg : null
   };
+
+  if (eventType === 'SHIFT_CLOSE') {
+    payload.handover_summary = buildShiftSummary(payload);
+    renderShiftSummary(payload.handover_summary);
+  }
 
   const update = batch ? (batch.package_type === 'mix'
     ? { last_comp1: target.last_comp1, last_comp2: target.last_comp2, last_finished: target.last_finished, active_component: activeComp }
@@ -1468,6 +1515,7 @@ async function resolvePendingProduction() {
   }
   myDeltaKg += Number(operation.report.total_good_kg) || 0;
   local.confirmedKg = myDeltaKg;
+  local.confirmedMix = addMixOutput(local.confirmedMix || {}, operation.report);
   if (local.unitDrafts) delete local.unitDrafts[batchId];
   if (event === 'PARTY_CLOSE' && local.closeDrafts) delete local.closeDrafts[batchId];
   local.adjustmentsBatchId = null;
@@ -1479,7 +1527,7 @@ async function resolvePendingProduction() {
     Object.assign(local, {
       shiftAccepted: false, operator: '', handoverStatus: null, shiftKey: null,
       shiftStartISO: null, sessionId: null, productionStarts: null, cachedBatch: null, paceDraft: null,
-      unitDrafts: {}, closeDrafts: {}, activeComponents: {}, confirmedKg: 0
+      unitDrafts: {}, closeDrafts: {}, activeComponents: {}, confirmedKg: 0, confirmedMix: {}, earningRate: null
     });
   }
   saveLocal();
@@ -1786,18 +1834,34 @@ function removeDefect(i){
 
 // ===== Сдача смены =====
 function openSummary() {
+  const { dComp1, dComp2, dFin, dBox } = productionDelta('SHIFT_CLOSE');
+  const defectKg = local.defects.reduce((sum, defect) => sum + defect.kg, 0);
+  const pending = local.pendingProduction?.report;
+  const summary = pending?.event_type === 'SHIFT_CLOSE' && pending.handover_summary
+    ? pending.handover_summary
+    : buildShiftSummary({
+        event_type: 'SHIFT_CLOSE', package_type: batch?.package_type,
+        delta_comp1_kg: dComp1, delta_comp2_kg: dComp2, delta_finished_kg: dFin,
+        total_good_kg: Math.max(0, dComp1 + dComp2 + dFin + dBox - defectKg)
+      });
+  renderShiftSummary(summary);
+  openModal('modalSummary');
+}
+
+function renderShiftSummary(summary) {
   const si = getReportPeriod();
-  const goodKg = myKgForDisplay(true);
-  const earned = goodKg * EARNING_RATE;
+  const breakdown = [['comp1_kg', 'Компонент №1'], ['comp2_kg', 'Компонент №2'], ['finished_kg', 'Готовая краска']];
   document.getElementById('summaryRows').innerHTML = `
     <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Линия / Смена:</span><b>№${local.line} (${si.name})</b></div>
     <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Оператор:</span><b>${local.operator}</b></div>
     <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Партия:</span><b>${batch?batch.batch_number+' (останется открытой)':'нет открытой'}</b></div>
     <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Код продукта:</span><b>${batch?(batch.product_code||'—'):'—'}</b></div>
-    <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Ваша выработка:</span><b class="text-[#34d399]">${goodKg} кг</b></div>
-    <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Пыль за смену</span><b id="summaryDustTotal">${formatDust(shiftDustGrams())}</b></div>
-    <div class="flex justify-between py-1"><span class="text-gray-400">Стимулирующие выплаты:</span><b class="text-[#38bdf8]">${Math.round(earned)} ₽</b></div>`;
-  openModal('modalSummary');
+    ${breakdown.filter(([key]) => summary[key] != null).map(([key, label]) =>
+      `<div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">${label}</span><b>${summary[key]} ${weightUnit()}</b></div>`).join('')}
+    <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Ваша выработка:</span><b class="text-[#34d399]">${summary.personal_kg} ${weightUnit()}</b></div>
+    <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Пыль за смену</span><b id="summaryDustTotal">${formatDust(summary.dust_kg * 1000)}</b></div>
+    <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Тариф</span><b>${formatEarning(summary.rate_rub_per_kg)} ₽/${weightUnit()}</b></div>
+    <div class="flex justify-between py-1"><span class="text-gray-400">Стимулирующие выплаты:</span><b class="text-[#38bdf8]">${formatEarning(summary.payment_rub)} ₽</b></div>`;
 }
 
 async function submitFinalShift() {
@@ -1856,15 +1920,27 @@ async function loadStats() {
     const day = [...shifts].filter(key => key.endsWith('|ДЕНЬ')).length;
     const night = [...shifts].filter(key => key.endsWith('|НОЧЬ')).length;
     // кг: новые записи считаем по дельтам, старые (без shift_key) — по снимку SHIFT_CLOSE/PARTY_CLOSE
-    let kg=0;
-    rows.forEach(({ row: r })=>{
-      if (r.shift_key) {
-        kg += (+r.delta_comp1_kg||0)+(+r.delta_comp2_kg||0)+(+r.delta_finished_kg||0)+(+r.delta_boxes_kg||0)-(+r.defect_kg||0);
+    let legacyKg = 0;
+    const ratedSessions = new Map();
+    rows.forEach(({ row: r, key })=>{
+      if (r.earning_rate != null) {
+        const session = r.operator_session_id || JSON.stringify([key, r.line_number, r.earning_rate]);
+        const totals = ratedSessions.get(session) || { kg: 0, rate: Number(r.earning_rate) };
+        totals.kg += Number(r.total_good_kg) || 0;
+        if (r.handover_summary) totals.payment = Number(r.handover_summary.payment_rub);
+        ratedSessions.set(session, totals);
+      } else if (r.shift_key) {
+        legacyKg += (+r.delta_comp1_kg||0)+(+r.delta_comp2_kg||0)+(+r.delta_finished_kg||0)+(+r.delta_boxes_kg||0)-(+r.defect_kg||0);
       } else if (r.event_type!=='PRODUCTION') {
-        const k=+r.total_good_kg||0; kg+=k;
+        legacyKg += Number(r.total_good_kg) || 0;
       }
     });
-    const earned = Math.max(0, kg) * EARNING_RATE;
+    let kg = Math.max(0, legacyKg);
+    let earned = kg * LEGACY_EARNING_RATE;
+    for (const totals of ratedSessions.values()) {
+      kg += totals.kg;
+      earned += totals.payment ?? Math.round(totals.kg * totals.rate * 100) / 100;
+    }
     document.getElementById('stDayShifts').innerText = day;
     document.getElementById('stNightShifts').innerText = night;
     document.getElementById('stPaintKg').innerText = Math.max(0,kg).toLocaleString('ru-RU')+' кг';
@@ -1994,6 +2070,7 @@ const PRIMATEK_I18N = {
     "Сводка сдачи смены":"Smenani topshirish hisoboti","Партия останется открытой для следующего оператора.":"Partiya keyingi operator uchun ochiq qoladi.",
     "Подтвердить и сдать":"Tasdiqlash va topshirish","Назад":"Orqaga","Моя выработка":"Mening ishlab chiqarishim",
     "С даты":"Boshlanish sanasi","По дату":"Tugash sanasi","Дневные смены":"Kunduzgi smenalar","Ночные смены":"Tungi smenalar",
+    "Стимулирующие выплаты:":"Rag‘batlantirish to‘lovi:","Готовая краска":"Tayyor bo‘yoq","Компонент №1":"1-komponent","Компонент №2":"2-komponent","Тариф":"Tarif","Не удалось загрузить итоги смены. Проверьте соединение.":"Smena yakunlari yuklanmadi. Ulanishni tekshiring.",
     "Произведено краски":"Ishlab chiqarilgan bo‘yoq","Закрыть":"Yopish","Ваша выработка:":"Sizning ishlab chiqarishingiz:",
     "нет открытой":"ochiq partiya yo‘q","Смена сдана!":"Smena topshirildi!","Отправка...":"Yuborilmoqda...",
     "Сначала введите фамилию!":"Avval familiyangizni kiriting!","Выберите причину поломки...":"Nosozlik sababini tanlang...",
@@ -2051,6 +2128,7 @@ const PRIMATEK_I18N = {
     "Сводка сдачи смены":"Ҷамъбасти супоридани баст","Партия останется открытой для следующего оператора.":"Партия барои оператори навбатӣ кушода мемонад.",
     "Подтвердить и сдать":"Тасдиқ ва супоридан","Назад":"Бозгашт","Моя выработка":"Истеҳсоли ман",
     "С даты":"Аз санаи","По дату":"То санаи","Дневные смены":"Бастҳои рӯзона","Ночные смены":"Бастҳои шабона",
+    "Стимулирующие выплаты:":"Пардохти ҳавасмандгардонӣ:","Готовая краска":"Ранги тайёр","Компонент №1":"Ҷузъи №1","Компонент №2":"Ҷузъи №2","Тариф":"Тариф","Не удалось загрузить итоги смены. Проверьте соединение.":"Ҷамъбасти баст бор нашуд. Пайвастро санҷед.",
     "Произведено краски":"Ранги истеҳсолшуда","Закрыть":"Пӯшидан","Ваша выработка:":"Истеҳсоли шумо:",
     "нет открытой":"партияи кушода нест","Смена сдана!":"Баст супорида шуд!","Отправка...":"Фиристода мешавад...",
     "Сначала введите фамилию!":"Аввал насаби худро ворид кунед!","Выберите причину поломки...":"Сабаби вайрониро интихоб кунед...",
@@ -2071,7 +2149,11 @@ function setPrimatekLanguage(lang) {
   localStorage.setItem(PRIMATEK_LANG_KEY, lang);
   applyPrimatekLanguage();
   renderDust();
-  if (local.shiftAccepted) loadPlanFromCloud();
+  if (local.shiftAccepted) {
+    calculateProduction();
+    if (document.getElementById('modalSummary').classList.contains('open')) openSummary();
+    loadPlanFromCloud();
+  }
 }
 const PRIMATEK_TEXT_STATE = new WeakMap();
 function applyPrimatekLanguage() {

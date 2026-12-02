@@ -713,7 +713,7 @@ function getMascotAsset(message, kind) {
       let statusClass = 'st-idle';
       let statusText = 'Смена не принята';
       let op = '—', batch = '—', ral = '—', boxText = '—', timeText = 'Замеров не было';
-      let shiftKg = 0, partyKg = 0, chipsKg = 0;
+      let partyKg = 0;
       const activeBatch = rawBatches.find(b => Number(b.line_number) === lineNum) || null;
       batch = activeBatch ? activeBatch.batch_number : '—';
       ral = activeBatch ? activeBatch.ral_color : '—';
@@ -738,8 +738,7 @@ function getMascotAsset(message, kind) {
       const dustKg = currentDust?.key === period.planDate + '|' + period.shiftName
         ? shiftTotals(currentShiftEvents, currentDust.rows.filter(row => Number(row.line_number) === lineNum)).dust
         : null;
-      shiftKg = currentShiftEvents.reduce((sum, r) => sum + (Number(r.total_good_kg) || 0), 0);
-      chipsKg = currentShiftEvents.reduce((sum, r) => sum + (Number(r.chips_kg) || 0), 0);
+      const { paint: finishedKg, parts: chipsKg } = shiftTotals(currentShiftEvents);
 
       if (latestAny?.event_type === 'SHIFT_CLOSE') {
         statusText = 'Смена сдана';
@@ -762,7 +761,6 @@ function getMascotAsset(message, kind) {
       } else {
         timeText = '';
       }
-      const finishedKg = Math.max(0, shiftKg - chipsKg);
 
       const linePlanObj = rawPlans.find(p => Number(p.line_number) === lineNum);
       const linePlan = linePlanObj ? Number(linePlanObj.plan_kg) : 0;

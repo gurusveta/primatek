@@ -1116,19 +1116,60 @@ test('operator keeps independent shifts, parties and dust on lines 2 and 4 and c
   await switchTo(4);
   assert.equal(await page.locator('#mixUnitInput').inputValue(), '6');
   assert.equal((await localState(page)).sessionId, four);
+  await page.evaluate(() => openSummary());
+  const summary = page.locator('#summaryRows');
+  for (const [language, label] of [['uz', '1-komponent'], ['tg', 'Ҷузъи №1'], ['ru', 'Компонент №1']]) {
+    await page.evaluate(lang => setPrimatekLanguage(lang), language);
+    assert.ok((await summary.innerText()).includes(label));
+  }
+  assert.match(await summary.innerText(), /Компонент №1\s*40 кг[\s\S]+Компонент №2\s*60 кг[\s\S]+Готовая краска\s*80 кг/);
+  assert.match(await summary.innerText(), /Ваша выработка:\s*180 кг[\s\S]+1,50 ₽\/кг[\s\S]+270,00 ₽/);
   await page.evaluate(() => submitFinalShift());
   assert.equal((await localState(page)).shiftAccepted, false);
   assert.deepEqual(database.reports.filter(row => row.event_type === 'SHIFT_CLOSE')
     .map(row => [row.line_number, row.total_good_kg, row.dust_bags_kg]).sort((a,b) => a[0]-b[0]), [[2,40,2],[4,80,0]]);
   assert.equal(database.reports.filter(row => row.line_number === 4).reduce((sum, row) => sum + (row.total_good_kg || 0), 0), 180);
   assert.ok([database.batch, ...database.additionalBatches].every(batch => batch.status === 'open'));
+  const closes = database.reports.filter(row => row.event_type === 'SHIFT_CLOSE');
+  assert.deepEqual(closes.find(row => row.line_number === 4).handover_summary, {
+    comp1_kg:40, comp2_kg:60, finished_kg:80, personal_kg:180,
+    rate_rub_per_kg:1.5, payment_rub:270, dust_kg:0
+  });
+  assert.deepEqual(closes.find(row => row.line_number === 2).handover_summary, {
+    personal_kg:40, rate_rub_per_kg:1.5, payment_rub:60, dust_kg:2
+  });
+  database.reports.push(
+    { id:101, event_type:'SHIFT_CLOSE', shift_key:key, line_number:6, operator_name:'ТЕСТ ОПЕРАТОР',
+      operator_session_id:'line-6', total_good_kg:60, earning_rate:0.5 },
+    { id:102, event_type:'SHIFT_CLOSE', shift_key:key, line_number:2, operator_name:'ТЕСТ ОПЕРАТОР',
+      delta_boxes_kg:20, total_good_kg:20 }
+  );
   await page.locator('#statsOperatorName').evaluate(el => { el.value = 'Тест Оператор'; });
   await page.locator('#customDateFrom').evaluate(el => { el.value = '2026-11-27'; });
   await page.locator('#customDateTo').evaluate(el => { el.value = '2026-11-27'; });
   await page.evaluate(() => loadStats());
   assert.equal(await page.locator('#stDayShifts').textContent(), '1');
-  assert.equal(await page.locator('#stPaintKg').textContent(), '220 кг');
-  assert.equal(await page.locator('#stEarnedRub').textContent(), '110 ₽');
+  assert.equal(await page.locator('#stPaintKg').textContent(), '300 кг');
+  assert.equal(await page.locator('#stEarnedRub').textContent(), '370 ₽');
+
+  const dashboard = await page.context().newPage();
+  await dashboard.goto(url + '/docs/dashboard.html');
+  await dashboard.evaluate(() => openSupervisorReport('2026-11-27|ДЕНЬ'));
+  const line = dashboard.locator('.report-table tr').filter({ hasText: '№4' });
+  assert.match(await line.innerText(), /80 кг\s+100 кг\s+40 кг\s+60 кг/);
+  await line.getByText('Итог оператора').click();
+  assert.match(await line.innerText(), /Личная выработка · 180 кг[\s\S]+1,50 ₽\/кг[\s\S]+270,00 ₽/);
+  await dashboard.evaluate(async () => {
+    document.getElementById('historyFrom').value = '2026-11-27';
+    document.getElementById('historyTo').value = '2026-11-27';
+    document.getElementById('historyLine').value = '4';
+    await searchHistory();
+  });
+  assert.match(await dashboard.locator('#historyResults').textContent(), /Готовая краскаКомпонент №1Компонент №2/);
+  assert.match(await dashboard.locator('#historyResults').textContent(), /Личная выработка · 180 кг/);
+  await dashboard.evaluate(() => openAnalytics(4, {from:'2026-11-01', to:'2026-11-30'}));
+  await dashboard.waitForFunction(() => analyticsState?.line === 4);
+  assert.equal(await dashboard.evaluate(() => analyticsState.points.reduce((sum, point) => sum + point.paint, 0)), 80);
 });
 
 test('Парето, Исикава и контрольная точка связаны с записью мероприятия', async t => {

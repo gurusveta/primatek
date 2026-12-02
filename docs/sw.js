@@ -1,6 +1,6 @@
 const scope = new URL(self.registration.scope);
 const cachePrefix = 'primatek-operator-' + scope.pathname + ':';
-const cacheName = cachePrefix + '2';
+const cacheName = cachePrefix + '3';
 const app = new URL('index.html', scope).href;
 const dustScript = new URL('dust.js', scope).href;
 const dependencies = [
