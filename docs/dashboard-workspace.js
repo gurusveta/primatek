@@ -810,38 +810,53 @@ function backToAnalytics() {
   else dashboardDialog.close();
 }
 
-function showRepairPareto() {
-  const repairs=analyticsState.intervals.filter(row=>row.status==='РЕМОНТ');
-  const groups=[...groupDashboardRows(repairs,row=>row.reason)].map(([reason,events])=>({reason,events,ms:events.reduce((sum,row)=>sum+row.ms,0)}))
-    .sort((a,b)=>b.ms-a.ms);
-  const total=groups.reduce((sum,row)=>sum+row.ms,0);
-  let cumulative=0;
-  showPanel('Парето · причины ремонта','<div class="board-stack">'+
-    (groups.length?chartBars(groups.map(group=>({label:group.reason,value:group.ms,
-      display:hoursText(group.ms)+' · накоплено '+Math.round((cumulative+=group.ms)/total*100)+'%'}))):'<p>Ремонтов за период нет.</p>')+
-    groups.map((group,i)=>'<details><summary>'+escapeHtml(group.reason)+' · остановок: '+group.events.length+'</summary>'+
-      group.events.map(row=>'<p>№'+row.line+' · '+dateText(row.opened)+' · '+hoursText(row.ms)+'</p>').join('')+
-      '<button data-fish="'+i+'">Разобрать по Исикаве</button></details>').join('')+
-    '<button onclick="expandChart(\'status\')">К времени по статусам</button></div>');
-  dashboardPanel.querySelectorAll('[data-fish]').forEach(button=>button.onclick=()=>showFishbone(groups[Number(button.dataset.fish)].reason));
-}
+let paretoRequest = 0;
 
-function showFishbone(reason) {
-  const {line,range}=analyticsState;
-  const storageKey='primatek-ishikawa:'+JSON.stringify([line,range.from,range.to,reason]);
-  let notes={};
-  try {notes=JSON.parse(localStorage.getItem(storageKey))||{};} catch(error){console.error(error);}
-  const branches=['Оборудование','Материал','Процесс','Обслуживание'];
-  showPanel('Диаграмма Исикавы','<form id="fishboneForm" class="board-stack"><p><strong>Проблема:</strong> '+escapeHtml(reason)+
-    (line?' · линия №'+line:' · цех')+'</p><div class="fishbone">'+branches.map(branch=>
-      '<label>'+branch+'<textarea name="'+branch+'" placeholder="Гипотеза или подтверждённая причина">'+escapeHtml(notes[branch]||'')+'</textarea></label>').join('')+
-    '</div><div class="board-actions"><button type="submit">Сохранить на этом устройстве</button><button type="button" onclick="showRepairPareto()">К Парето</button><p role="status"></p></div></form>');
-  document.getElementById('fishboneForm').onsubmit=event=>{
+async function showRepairPareto(line = analyticsState.line, range = analyticsState.range) {
+  const request = ++paretoRequest;
+  showPanel('Парето · причины ремонта', '<div class="board-stack"><form id="paretoFilters" class="board-filters">' +
+    '<label>Линия<select name="line"><option value="">Весь цех</option>' +
+    HISTORICAL_LINES.map(number => '<option value="' + number + '">Линия №' + number + '</option>').join('') +
+    '</select></label>' + rangeInputs(range.from, range.to, 'pareto') + '<button>Показать</button></form>' +
+    '<p class="board-muted">Производственные сутки начинаются в 08:00 МСК. Время оценено по зарегистрированным статусам ремонта.</p>' +
+    '<div id="paretoResults" role="region" aria-label="Результаты Парето">Загрузка…</div>' +
+    '<button onclick="expandChart(\'status\')">К времени по статусам</button></div>');
+  const filters = document.getElementById('paretoFilters');
+  const results = document.getElementById('paretoResults');
+  filters.elements.line.value = line ?? '';
+  filters.onsubmit = event => {
     event.preventDefault();
-    const status=event.currentTarget.querySelector('[role=status]');
-    try {
-      localStorage.setItem(storageKey,JSON.stringify(Object.fromEntries(new FormData(event.currentTarget))));
-      status.textContent='Сохранено на этом устройстве.';
-    } catch(error){status.textContent='Не удалось сохранить.';}
+    void showRepairPareto(Number(filters.elements.line.value) || null, {
+      from: document.getElementById('paretoFrom').value, to: document.getElementById('paretoTo').value
+    });
   };
+  try {
+    range = reportingRange(range.from, range.to);
+    const from = Date.parse(range.start);
+    const to = Math.min(Date.now(), Date.parse(range.end));
+    const { repairIntervals, lossGroups, renderPareto, renderResearch } = await import('./production-losses.mjs');
+    const rows = to <= from ? [] : (await Promise.all((line ? [line] : HISTORICAL_LINES).map(async number => {
+      const timeline = () => client.from('shift_reports').select('id,line_number,created_at,event_type,line_status,repair_reason')
+        .eq('line_number', number).eq('event_type', 'STATUS_CHANGE');
+      const { data: anchor, error } = await timeline().not('line_status', 'is', null).neq('line_status', 'РЕМОНТ')
+        .lt('created_at', range.start).order('created_at', { ascending: false }).order('id', { ascending: false })
+        .limit(1).maybeSingle().abortSignal(AbortSignal.timeout(15000));
+      if (error) throw error;
+      return readPages(() => {
+        const query = timeline().lt('created_at', new Date(to).toISOString());
+        return anchor ? query.gte('created_at', anchor.created_at) : query;
+      }, 'id');
+    }))).flat();
+    if (request !== paretoRequest || !results.isConnected || !dashboardDialog.open) return;
+    const groups = lossGroups(repairIntervals(rows, from, to));
+    renderPareto(results, groups, line, group => renderResearch({
+      line, range, group, showPanel, panel: dashboardPanel, back: () => showRepairPareto(line, range)
+    }));
+  } catch (error) {
+    if (request !== paretoRequest || !results.isConnected) return;
+    results.textContent = range.from && range.to && range.from <= range.to
+      ? 'Не удалось загрузить события ремонта. Проверьте соединение и повторите запрос.'
+      : 'Укажите корректные границы периода.';
+    console.error(error);
+  }
 }

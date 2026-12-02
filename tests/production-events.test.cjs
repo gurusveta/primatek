@@ -80,3 +80,47 @@ test('isolated migration enforces membership, immutable revisions and audit attr
   assert.deepEqual((await db.query('select * from public.production_events')).rows, []);
   await assert.rejects(() => db.query(insert));
 });
+
+test('transactional journal transfer preserves UUID and archive state and never overwrites conflicts', async t => {
+  const { journalTransferSql } = await import('../scripts/production-journal-transfer.mjs');
+  const db = new PGlite();
+  t.after(() => db.close());
+  await db.exec(`
+    create role anon;
+    create role authenticated;
+    create schema auth;
+    create table auth.users (id uuid primary key);
+    create function auth.uid() returns uuid language sql stable as $$
+      select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
+    $$;
+    grant usage on schema auth to anon, authenticated;
+    insert into auth.users values ('${editor}'), ('${reader}');
+  `);
+  await db.exec(readFileSync('supabase/migrations/20261201035633_production_events.sql', 'utf8'));
+  await db.exec(`insert into public.production_event_members values
+    ('${editor}', 'editor', 'Редактор'), ('${reader}', 'reader', 'Читатель')`);
+  const active = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', event_date: '2026-11-30',
+    category: 'organization', title: 'Активное $backup$', description: 'Подготовка', lines: [6, 1, 6], archived: false };
+  const archived = { ...active, id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', title: 'Архив', archived: true };
+  const backup = { version: 1, events: [active, archived], history: [{ snapshot: active }] };
+  const current = async () => (await db.query('select id,title,archived,revision from public.production_events order by id')).rows;
+  assert.throws(() => journalTransferSql(editor, [backup, { ...backup, events: [{ ...active, title: 'Конфликт' }] }]), /расходятся/);
+  await assert.rejects(() => db.exec(journalTransferSql(reader, [backup], true)), /membership/);
+  await db.exec('rollback');
+  await db.exec(journalTransferSql(editor, [backup]));
+  assert.deepEqual(await current(), []);
+  await db.exec(journalTransferSql(editor, [backup, backup], true));
+  const transferred = await current();
+  assert.deepEqual(transferred, [
+    { id: active.id, title: active.title, archived: false, revision: 1 },
+    { id: archived.id, title: archived.title, archived: true, revision: 2 }
+  ]);
+  await db.exec(journalTransferSql(editor, [backup], true));
+  assert.deepEqual(await current(), transferred);
+  const conflict = { ...backup, events: [{ ...active, title: 'Конфликт' }] };
+  await assert.rejects(() => db.exec(journalTransferSql(editor, [conflict], true)), /Conflicting server record/);
+  await db.exec('rollback');
+  assert.deepEqual(await current(), transferred);
+  assert.equal((await db.query('select * from public.production_event_history')).rows.length, 3);
+  assert.equal(backup.history.length, 1);
+});

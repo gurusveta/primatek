@@ -17,17 +17,20 @@ const mockSDK = `
   }
   class Query {
     constructor(table) { this.table = table; this.filters = {}; }
-    select(columns) { this.publicEvents = this.table === 'production_events' && columns !== '*'; this.scoreboard = this.table === 'shift_reports' && (columns === 'id' || columns?.startsWith('id,created_at,operation_id')); return this; }
+    select(columns) { this.lossTimeline = columns?.startsWith('id,line_number,created_at,event_type'); this.publicEvents = this.table === 'production_events' && columns !== '*'; this.scoreboard = this.table === 'shift_reports' && (columns === 'id' || columns?.startsWith('id,created_at,operation_id')); return this; }
     eq(key, value) { this.filters[key] = value; return this; }
     is(key, value) { return this.eq(key, value); }
+    or(expression) { this.alternatives = expression; return this; }
+    not(key, operator, value) { return this.neq(key, value); }
+    neq(key, value) { (this.excluded ||= []).push([key, value]); return this; }
     in(key, values) { this.filters[key] = values; return this; }
     gte(key, value) { (this.bounds ||= []).push([key, 'gte', value]); return this; }
     lte(key, value) { (this.bounds ||= []).push([key, 'lte', value]); return this; }
     gt(key, value) { (this.bounds ||= []).push([key, 'gt', value]); return this; }
     lt(key, value) { (this.bounds ||= []).push([key, 'lt', value]); return this; }
-    order(key, options) { if (this.scoreboard) this.sort = options.ascending ? 1 : -1; return this; }
+    order(key, options) { if (this.scoreboard || this.lossTimeline) this.sort = options?.ascending === false ? -1 : 1; return this; }
     abortSignal() { return this; }
-    limit(size) { if (this.scoreboard) this.size = size; return this; }
+    limit(size) { if (this.scoreboard || this.lossTimeline) this.size = size; return this; }
     range(start, end) { this.window = [start, end + 1]; return this; }
     single() { this.one = true; return this; }
     maybeSingle() { return this.single(); }
@@ -35,7 +38,7 @@ const mockSDK = `
     update(row) { this.updateRow = row; return this; }
     then(resolve, reject) {
       return request(this.rows ? 'insert' : this.updateRow ? 'update' : 'select',
-        this.table, { filters: this.filters, rows: this.rows, update: this.updateRow, one: this.one, bounds: this.bounds, window: this.window, sort: this.sort, size: this.size, scoreboard: this.scoreboard, publicEvents: this.publicEvents }).then(resolve, reject);
+        this.table, { filters: this.filters, rows: this.rows, update: this.updateRow, one: this.one, bounds: this.bounds, excluded: this.excluded, alternatives: this.alternatives, window: this.window, sort: this.sort, size: this.size, scoreboard: this.scoreboard, publicEvents: this.publicEvents }).then(resolve, reject);
     }
   }
   window.supabase = { createClient: (_, __, options) => {
@@ -193,8 +196,18 @@ function handleRequest({ method, table, args }) {
     batches: [database.batch, ...(database.additionalBatches || [])], shift_reports: database.reports,
     shift_plans: database.plans || []
   }[table];
+  const matchesAlternative = row => !args.alternatives || Array.from(args.alternatives.matchAll(/and\(([^)]+)\)/g)).some(([, group]) =>
+    group.split(',').every(condition => {
+      const [, column, operator, value] = /^(\w+)\.(\w+)\.(.*)$/.exec(condition);
+      if (operator === 'is') return row[column] == null && value === 'null';
+      if (operator === 'gte') return row[column] >= value;
+      if (operator === 'lte') return row[column] <= value;
+      return row[column] < value;
+    }));
   let selected = rows.filter(row => Object.entries(args.filters)
     .every(([key, value]) => Array.isArray(value) ? value.includes(row[key]) : row[key] === value) &&
+    matchesAlternative(row) &&
+    (args.excluded || []).every(([key, value]) => (row[key] ?? null) !== value) &&
     (args.bounds || []).every(([key, op, value]) => {
       if (op === 'gte') return row[key] >= value;
       if (op === 'gt') return row[key] > value;
@@ -222,7 +235,8 @@ before(async () => {
       response.setHeader('content-type', 'image/png');
       response.end(readFileSync('.' + pathname));
     } else if (/^\/docs\/production-scoreboard(?:-data|-config|-chart)?\.mjs$/.test(pathname) ||
-        ['/docs/production-scoreboard.css', '/docs/production-events.mjs'].includes(pathname)) {
+        ['/docs/production-scoreboard.css', '/docs/production-events.mjs',
+          '/docs/production-losses.mjs', '/docs/production-improvement.css'].includes(pathname)) {
       response.setHeader('content-type', pathname.endsWith('.css') ? 'text/css' : 'text/javascript');
       response.end(readFileSync('.' + pathname));
     } else if (['/', '/index.html', '/sw.js', '/docs/', '/docs/index.html', '/docs/sw.js', '/docs/dust.js', '/docs/dashboard-workspace.js', '/docs/dashboard.html', '/dashboard.html'].includes(pathname)) {
@@ -923,6 +937,11 @@ test('production changes journal creates, filters, edits and archives with isola
   assert.match(await page.locator('.scoreboard-event-detail').last().innerText(), /Линии № 5, 6/);
   assert.ok(await page.locator('#scoreboard-charts .scoreboard-line.recorded').count());
   if (capture) await page.screenshot({path: capture + '/production-events-charts.png'});
+  await page.locator('.scoreboard-event-detail').last().locator('article').filter({ hasText: 'Cleaning Team' })
+    .getByRole('button', { name: 'Открыть в журнале' }).click();
+  await list.getByRole('heading', { name: /Cleaning Team/ }).waitFor();
+  assert.equal(await list.locator('article').count(), 1);
+  await page.locator('#production-event-close').click();
   database.failEventRead = true;
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await page.locator('#production-event-status').waitFor();
@@ -1109,4 +1128,80 @@ test('operator keeps independent shifts, parties and dust on lines 2 and 4 and c
   assert.equal(await page.locator('#stDayShifts').textContent(), '1');
   assert.equal(await page.locator('#stPaintKg').textContent(), '220 кг');
   assert.equal(await page.locator('#stEarnedRub').textContent(), '110 ₽');
+});
+
+test('Парето, Исикава и контрольная точка связаны с записью мероприятия', async t => {
+  database = fixture();
+  database.reports = [
+    { id: 1, event_type: 'STATUS_CHANGE', line_number: 6, created_at: '2026-11-30T04:30:00Z', line_status: 'РЕМОНТ' },
+    { id: 2, event_type: 'SHIFT_CLOSE', line_number: 6, created_at: '2026-11-30T05:10:00Z', line_status: 'РЕМОНТ' },
+    { id: 3, event_type: 'STATUS_CHANGE', line_number: 6, created_at: '2026-11-30T05:30:00Z', line_status: 'РЕМОНТ', repair_reason: 'Обрыв' },
+    { id: 4, event_type: 'STATUS_CHANGE', line_number: 6, created_at: '2026-11-30T07:00:00Z', line_status: 'В РАБОТЕ' },
+    { id: 5, event_type: 'STATUS_CHANGE', line_number: 14, created_at: '2026-11-30T05:00:00Z', line_status: 'РЕМОНТ' },
+    { id: 6, event_type: 'STATUS_CHANGE', line_number: 14, created_at: '2026-11-30T06:00:00Z', line_status: 'В РАБОТЕ' }
+  ];
+  const context = await browser.newContext();
+  t.after(() => context.close());
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.clock.install({ time: new Date('2026-11-30T09:00:00Z') });
+  await page.goto(url + '/docs/dashboard.html');
+  await page.evaluate(() => localStorage.setItem('primatek-ishikawa:' + JSON.stringify([
+    6, '2026-11-30', '2026-11-30', 'Обрыв'
+  ]), '{"Оборудование":"Старый осмотр"}'));
+  await page.locator('#nav-analytics').click();
+  await page.getByRole('button', { name: /Время по статусам/ }).click();
+  await page.getByRole('button', { name: 'Парето по ремонту' }).click();
+  const results = page.locator('#paretoResults');
+  await results.locator('.curve').waitFor();
+  assert.equal(await results.locator('.bar').count(), 2);
+  assert.match(await results.innerText(), /Причина не указана · 1 маш.-ч/);
+  const filters = page.locator('#paretoFilters');
+  await filters.getByLabel('Линия').selectOption('6');
+  await filters.getByLabel('С даты').fill('2026-12-01');
+  await filters.getByLabel('По дату').fill('2026-12-01');
+  await filters.getByRole('button', { name: 'Показать' }).click();
+  await results.getByText('За выбранный период ремонты не зарегистрированы.').waitFor();
+  await filters.getByLabel('С даты').fill('2026-11-30');
+  await filters.getByLabel('По дату').fill('2026-11-30');
+  await filters.getByRole('button', { name: 'Показать' }).click();
+  await results.locator('summary').filter({ hasText: /Обрыв · 2 ч/ }).click();
+  assert.match(await results.innerText(), /записи № 1, 3, 4/);
+  await results.getByRole('button', { name: 'Разобрать по Исикаве' }).click();
+  const research = page.locator('#research');
+  await research.getByText(/Линия №6 · 2026-11-30/).waitFor();
+  await research.getByText('Прежняя заметка · статус не установлен').click();
+  await research.getByText('Старый осмотр').waitFor();
+  await research.getByRole('button', { name: 'Добавить гипотезу' }).first().click();
+  await research.getByLabel('Предполагаемая причина').fill('Износ');
+  await research.getByLabel('Статус').selectOption('Подтверждена');
+  await research.getByLabel('Ответственный').fill('Мастер');
+  await research.getByLabel('Способ проверки').fill('Осмотр');
+  await research.getByLabel('Результат проверки').fill('Выработка на детали');
+  await research.getByRole('button', { name: 'Сохранить исследование' }).click();
+  await research.getByRole('button', { name: 'К Парето' }).click();
+  await results.locator('summary').filter({ hasText: /Обрыв · 2 ч/ }).click();
+  await results.getByRole('button', { name: 'Разобрать по Исикаве' }).click();
+  assert.equal(await research.getByLabel('Статус').inputValue(), 'Подтверждена');
+  assert.equal(await research.getByLabel('Результат проверки').inputValue(), 'Выработка на детали');
+  await research.getByRole('button', { name: 'Создать мероприятие' }).click();
+  const eventForm = page.locator('#production-event-form');
+  assert.match(await eventForm.getByLabel('Описание').inputValue(), /Исследование № .*Линии № 6/);
+  await eventForm.getByRole('button', { name: 'Сохранить' }).click();
+  await page.locator('#production-event-list h3').getByText('Решение по проблеме: Обрыв').waitFor();
+  const download = page.waitForEvent('download');
+  await page.locator('#production-event-backup').click();
+  const backup = JSON.parse(readFileSync(await (await download).path(), 'utf8'));
+  assert.equal(backup.events.length, 1);
+  assert.equal(backup.history.length, 1);
+  await page.locator('#production-event-close').click();
+  await page.locator('#dashboardDialog').getByRole('button', { name: 'Закрыть' }).click();
+  await page.locator('#nav-live').click();
+  await page.locator('#scoreboard-expand').click();
+  await page.locator('.scoreboard-event-button').first().click();
+  await page.getByRole('button', { name: 'Открыть в журнале' }).first().click();
+  await page.locator('#production-event-list h3').getByText('Решение по проблеме: Обрыв').waitFor();
+  assert.equal(await page.locator('#production-event-list article details').first().getAttribute('open'), '');
+  assert.deepEqual(errors, []);
 });

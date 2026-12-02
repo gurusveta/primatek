@@ -91,6 +91,8 @@ export function setupProductionEvents({ client, publicClient, local }, lineNumbe
   let editing = null;
   let draftId = null;
   let busy = false;
+  let selectedEvent = null;
+  let researchDraft = null;
 
   get('category').add(new Option('Все категории', ''));
   for (const [value, label] of Object.entries(categories)) {
@@ -130,7 +132,7 @@ export function setupProductionEvents({ client, publicClient, local }, lineNumbe
 
   function publish() {
     onChange(events.filter(row => !row.archived).map(row => ({
-      date: row.event_date, label: row.title, lines: row.lines, description: row.description
+      id: row.id, date: row.event_date, label: row.title, lines: row.lines, description: row.description
     })));
   }
 
@@ -183,7 +185,9 @@ export function setupProductionEvents({ client, publicClient, local }, lineNumbe
     renderList();
   }
 
-  function open(which) {
+  function open(which, id = null) {
+    selectedEvent = id;
+    if (which !== 'add') researchDraft = null;
     intent = which;
     if (!dialog.open) dialog.showModal();
     openIntent();
@@ -244,22 +248,26 @@ export function setupProductionEvents({ client, publicClient, local }, lineNumbe
     const category = get('category').value;
     const line = get('line').value;
     const visible = events.filter(row =>
-      (!from || row.event_date >= from) && (!to || row.event_date <= to) &&
-      (!category || row.category === category) &&
-      (!line || (!row.lines.length || (line !== 'shop' && row.lines.includes(Number(line))))));
+      selectedEvent ? row.id === selectedEvent :
+        (!from || row.event_date >= from) && (!to || row.event_date <= to) &&
+        (!category || row.category === category) &&
+        (!line || (!row.lines.length || (line !== 'shop' && row.lines.includes(Number(line))))));
     const list = get('list');
     list.replaceChildren();
-    if (from && to && from > to) {
+    if (selectedEvent) list.append(action('К списку мероприятий', () => open('list')));
+    if (!selectedEvent && from && to && from > to) {
       list.append(text('p', 'Дата начала должна предшествовать дате окончания.'));
       return;
     }
-    if (!visible.length && loaded) list.append(text('p', 'События за выбранный период не найдены.'));
+    if (!visible.length && loaded) list.append(text('p', selectedEvent
+      ? 'Это мероприятие больше недоступно.' : 'События за выбранный период не найдены.'));
     for (const row of visible) {
       const item = text('article', '', 'production-event-item');
       item.append(text('h3', row.title), text('p',
         [eventDate(row.event_date), categories[row.category], eventScope(row.lines),
           ...(row.archived ? ['В архиве'] : [])].join(' · '), 'production-event-meta'));
       const details = text('details', '');
+      details.open = Boolean(selectedEvent);
       details.append(text('summary', 'Подробнее'), text('p', row.description));
       if (row.expected_result) details.append(text('p', 'Ожидаемый результат · ' + row.expected_result));
       if (row.created_by_name) details.append(text('p', 'Автор · ' + row.created_by_name + ' · ' + moscow.format(new Date(row.created_at)), 'production-event-meta'),
@@ -319,8 +327,15 @@ export function setupProductionEvents({ client, publicClient, local }, lineNumbe
       const field = form.elements[name];
       field.value = row?.[name] ?? (name === 'event_date' ? today.format(new Date()) : name === 'category' ? 'organization' : '');
     }
-    form.elements.scope.value = row?.lines.length ? 'lines' : 'shop';
-    renderLines(row?.lines);
+    const draft = row ? null : researchDraft;
+    const lines = row?.lines ?? (draft?.line ? [draft.line] : []);
+    if (draft) {
+      form.elements.title.value = ('Решение по проблеме: ' + draft.reason).slice(0, 160);
+      form.elements.description.value = 'Исследование № ' + draft.id + ' · ' + eventScope(lines) +
+        ' · ' + draft.from + ' — ' + draft.to + ' · ' + draft.reason + '\n\nРешение: ';
+    }
+    form.elements.scope.value = lines.length ? 'lines' : 'shop';
+    renderLines(lines);
     show('form');
     form.elements.event_date.focus();
   }
@@ -358,6 +373,7 @@ export function setupProductionEvents({ client, publicClient, local }, lineNumbe
       events = chronological([data, ...events.filter(event => event.id !== data.id)]);
       publish();
       intent = 'list';
+      researchDraft = null;
       show('list');
       renderList();
       await load();
@@ -373,11 +389,30 @@ export function setupProductionEvents({ client, publicClient, local }, lineNumbe
     }
   }
 
-  get('add').addEventListener('click', () => open('add'));
+  get('add').addEventListener('click', () => { researchDraft = null; open('add'); });
+  window.addEventListener('primatek-research-event', event => {
+    researchDraft = event.detail;
+    open('add');
+  });
+  const api = { openEvent: id => open('list', id) };
+  get('backup').addEventListener('click', () => {
+    try {
+      const state = readLocal();
+      const backup = new Blob([JSON.stringify({ version: 1, ...state }, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(backup);
+      const link = text('a', '');
+      link.href = url;
+      link.download = 'primatek-events-' + today.format(new Date()) + '.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      message.textContent = 'Не удалось прочитать локальные данные. Записи в браузере сохранены.';
+    }
+  });
   get('journal').addEventListener('click', () => open('list'));
-  get('list-add').addEventListener('click', () => openForm());
+  get('list-add').addEventListener('click', () => { researchDraft = null; openForm(); });
   get('close').addEventListener('click', () => dialog.close());
-  get('cancel').addEventListener('click', () => { intent = 'list'; openIntent(); });
+  get('cancel').addEventListener('click', () => { intent = 'list'; researchDraft = null; openIntent(); });
   get('reload').addEventListener('click', load);
   for (const id of ['from', 'to', 'category', 'line']) get(id).addEventListener('change', renderList);
   form.addEventListener('change', () => { get('lines').hidden = form.elements.scope.value !== 'lines'; });
@@ -427,7 +462,7 @@ export function setupProductionEvents({ client, publicClient, local }, lineNumbe
   if (local) {
     window.addEventListener('storage', event => { if (event.key === localKey || event.key === null) void load(); });
     void load();
-    return;
+    return api;
   }
   client.auth.onAuthStateChange((_event, next) => {
     const signedOut = Boolean(session && !next);
@@ -448,4 +483,5 @@ export function setupProductionEvents({ client, publicClient, local }, lineNumbe
     setTimeout(load, 0);
   });
   window.addEventListener('online', load);
+  return api;
 }

@@ -1,0 +1,21 @@
+.pareto-scroll { overflow-x: auto; }
+.pareto-chart { display: block; color: #b8c6d5; }
+.pareto-chart text { fill: currentColor; font: 12px system-ui; }
+.pareto-chart .grid { stroke: #51627a; }
+.pareto-chart .bar { fill: #72bdde; }
+.pareto-chart .curve { stroke: #d7b6ff; fill: none; stroke-width: 3; }
+.pareto-chart .vertex { fill: #d7b6ff; }
+.research-bone { min-width: 520px; width: 100%; max-height: 240px; color: #b9d1e7; }
+.research-bone path { fill: none; stroke: #84b2de; stroke-width: 3; }
+.research-bone text { fill: currentColor; font: 15px system-ui; }
+.research-bone a:focus text, .research-bone a:hover text { fill: #fff; text-decoration: underline; }
+.research-form fieldset { display: grid; gap: .6rem; padding: .8rem; border: 1px solid #536984; border-radius: .6rem; }
+.research-form label { display: grid; gap: .2rem; }
+.research-form textarea { resize: vertical; }
+.scoreboard-event-detail button {
+  margin-top: .35rem;
+  padding: .25rem .55rem;
+  border: 1px solid #9a8347;
+  border-radius: .35rem;
+  color: #ffe295;
+}

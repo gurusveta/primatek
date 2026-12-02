@@ -32,7 +32,7 @@ function axisStep(max) {
   return ([1, 2, 2.5, 5, 10].find(n => n * magnitude >= raw)) * magnitude;
 }
 
-export function renderChart(metric, points, markers, period) {
+export function renderChart(metric, points, markers, period, openEvent) {
   const figure = html('figure', 'scoreboard-chart');
   figure.append(html('figcaption', '', metric.label + ', ' + metric.unit));
   const values = points.map(p => p.result[metric.key]);
@@ -100,7 +100,11 @@ export function renderChart(metric, points, markers, period) {
         card.append(html('strong', '', marker.number + ' · ' + marker.label),
           html('p', '', date.format(at) + ' · ' + eventScope(marker.lines)),
           html('p', '', marker.description));
-        return card;
+        const link = html('button', '', 'Открыть в журнале');
+      link.type = 'button';
+      link.addEventListener('click', () => openEvent(marker.id));
+      card.append(link);
+      return card;
       }));
     };
     for (const event of ['pointerenter', 'focus', 'click']) mark.addEventListener(event, show);

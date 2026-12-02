@@ -16,8 +16,8 @@ const change = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2, signDi
 const date = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', year: 'numeric' });
 const time = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
 const metrics = [
-  { key: 'shop', label: 'Отдача цеха', unit: 'т/ч' },
-  { key: 'equipment', label: 'Удельная отдача оборудования', unit: 'кг/машино-час' }
+  { key: 'shop', label: 'Выпуск / Время', unit: 'т/ч' },
+  { key: 'equipment', label: 'Удельная эффективность', unit: 'кг/маш.-ч' }
 ];
 let snapshot;
 let improvements = [];
@@ -197,9 +197,10 @@ function render() {
     window,
     result: resultFor(window)
   }));
-  element('charts').replaceChildren(...metrics.map(m => renderChart(m, points, markers, period.value)));
+  element('charts').replaceChildren(...metrics.map(m => renderChart(m, points, markers, period.value, id => journal.openEvent(id))));
   const list = element('improvements');
   list.hidden = markers.length === 0;
+  element('marker-legend').hidden = list.hidden;
   list.replaceChildren(...markers.map((m, i) => make('li', '', (i + 1) + ' · ' + date.format(m.at) + ' · ' + m.label)));
 }
 
@@ -211,7 +212,7 @@ const journalClient = useServerJournal ? supabase.createClient(SUPABASE_URL, SUP
 const journalReader = useServerJournal ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
   accessToken: async () => null
 }) : null;
-setupProductionEvents({ client: journalClient, publicClient: journalReader, local: !useServerJournal }, HISTORICAL_LINES, events => {
+const journal = setupProductionEvents({ client: journalClient, publicClient: journalReader, local: !useServerJournal }, HISTORICAL_LINES, events => {
   improvements = events;
   if (snapshot) render();
 });
