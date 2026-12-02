@@ -233,10 +233,15 @@ before(async () => {
       const call = JSON.parse(body);
       if (database.loseHandoverResponse && call.table === 'shift_reports' &&
           call.method === 'insert' && call.args.rows[0].operation_id) {
-        const { commit } = database.loseHandoverResponse;
-        database.loseHandoverResponse = null;
-        if (commit) handleRequest(call);
-        response.destroy();
+        const loss = database.loseHandoverResponse;
+        if (loss.commit && !loss.committed) {
+          handleRequest(call);
+          loss.committed = true;
+        }
+        // Cut the body after the headers so the browser cannot transparently replay the POST.
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.write('{"data":');
+        setTimeout(() => response.destroy(), 30);
         return;
       }
       response.setHeader('content-type', 'application/json');
@@ -1288,6 +1293,7 @@ for (const committed of [false, true]) {
     const pending = (await localState(page)).pendingHandover;
     assert.ok(pending, await page.locator('#primatekNoticeText').innerText());
     assert.equal(database.reports.length, Number(committed));
+    database.loseHandoverResponse = null;
     await page.clock.setSystemTime(new Date('2026-12-01T20:01:00+03:00'));
     await page.reload();
     await page.waitForFunction(() => local.shiftAccepted && batchVerified && !refreshingWork);
