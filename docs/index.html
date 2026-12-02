@@ -911,7 +911,7 @@ async function acceptHandover() {
     local.defects = [];
     local.dust = [];
     local.confirmedKg = 0;
-    local.confirmedMix = {};
+    local.confirmedOutput = {};
     saveLocal();
     enterWorkMode();
     loadPlanFromCloud();
@@ -982,7 +982,7 @@ async function restoreMySession() {
       ['PRODUCTION', 'PARTY_CLOSE', 'SHIFT_CLOSE'].includes(report.event_type)
         ? total + (Number(report.total_good_kg) || 0) : total, 0);
     local.confirmedKg = myDeltaKg;
-    local.confirmedMix = rows.reduce(addMixOutput, {});
+    local.confirmedOutput = rows.reduce(addShiftOutput, {});
     saveLocal();
     onUnitInput();
     return true;
@@ -1385,11 +1385,15 @@ function productionDelta(eventType, closeOpts) {
   return { target, snap, dComp1, dComp2, dFin, dBox };
 }
 
-function addMixOutput(totals, report) {
-  if (!['PRODUCTION', 'PARTY_CLOSE', 'SHIFT_CLOSE'].includes(report.event_type) || report.package_type !== 'mix') return totals;
-  totals.comp1_kg = (totals.comp1_kg || 0) + (Number(report.delta_comp1_kg) || 0);
-  totals.comp2_kg = (totals.comp2_kg || 0) + (Number(report.delta_comp2_kg) || 0);
-  totals.finished_kg = (totals.finished_kg || 0) + (Number(report.delta_finished_kg) || 0);
+function addShiftOutput(totals, report) {
+  if (!['PRODUCTION', 'PARTY_CLOSE', 'SHIFT_CLOSE'].includes(report.event_type)) return totals;
+  if (report.package_type === 'mix') {
+    totals.comp1_kg = (totals.comp1_kg || 0) + (Number(report.delta_comp1_kg) || 0);
+    totals.comp2_kg = (totals.comp2_kg || 0) + (Number(report.delta_comp2_kg) || 0);
+    totals.finished_kg = (totals.finished_kg || 0) + (Number(report.delta_finished_kg) || 0);
+  } else if (report.package_type === 'box') {
+    totals.finished_kg = (totals.finished_kg || 0) + (Number(report.delta_boxes_kg) || 0);
+  }
   return totals;
 }
 
@@ -1405,7 +1409,7 @@ function buildShiftSummary(report) {
   const personalKg = myDeltaKg + report.total_good_kg;
   const rate = shiftEarningRate();
   return {
-    ...addMixOutput({ ...local.confirmedMix }, report),
+    ...addShiftOutput({ finished_kg: 0, ...local.confirmedOutput }, report),
     personal_kg: personalKg, rate_rub_per_kg: rate,
     payment_rub: Math.round(personalKg * rate * 100) / 100,
     dust_kg: shiftDustGrams() / 1000
@@ -1515,7 +1519,7 @@ async function resolvePendingProduction() {
   }
   myDeltaKg += Number(operation.report.total_good_kg) || 0;
   local.confirmedKg = myDeltaKg;
-  local.confirmedMix = addMixOutput(local.confirmedMix || {}, operation.report);
+  local.confirmedOutput = addShiftOutput(local.confirmedOutput || {}, operation.report);
   if (local.unitDrafts) delete local.unitDrafts[batchId];
   if (event === 'PARTY_CLOSE' && local.closeDrafts) delete local.closeDrafts[batchId];
   local.adjustmentsBatchId = null;
@@ -1527,7 +1531,7 @@ async function resolvePendingProduction() {
     Object.assign(local, {
       shiftAccepted: false, operator: '', handoverStatus: null, shiftKey: null,
       shiftStartISO: null, sessionId: null, productionStarts: null, cachedBatch: null, paceDraft: null,
-      unitDrafts: {}, closeDrafts: {}, activeComponents: {}, confirmedKg: 0, confirmedMix: {}, earningRate: null
+      unitDrafts: {}, closeDrafts: {}, activeComponents: {}, confirmedKg: 0, confirmedOutput: {}, earningRate: null
     });
   }
   saveLocal();
@@ -1841,7 +1845,7 @@ function openSummary() {
     ? pending.handover_summary
     : buildShiftSummary({
         event_type: 'SHIFT_CLOSE', package_type: batch?.package_type,
-        delta_comp1_kg: dComp1, delta_comp2_kg: dComp2, delta_finished_kg: dFin,
+        delta_comp1_kg: dComp1, delta_comp2_kg: dComp2, delta_finished_kg: dFin, delta_boxes_kg: dBox,
         total_good_kg: Math.max(0, dComp1 + dComp2 + dFin + dBox - defectKg)
       });
   renderShiftSummary(summary);

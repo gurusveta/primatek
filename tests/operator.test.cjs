@@ -1109,6 +1109,11 @@ test('operator keeps independent shifts, parties and dust on lines 2 and 4 and c
   await switchTo(2);
   assert.equal(await page.locator('#boxUnitInput').inputValue(), '361');
   assert.equal(await page.locator('#badgeDust').innerText(), '2,0 кг');
+  await page.evaluate(() => openSummary());
+  const boxSummary = await page.locator('#summaryRows').innerText();
+  assert.match(boxSummary, /Готовая краска\s*40 кг/);
+  assert.match(boxSummary, /Стимулирующие выплаты:\s*60,00 ₽/);
+  assert.doesNotMatch(boxSummary, /Компонент №/);
   await page.evaluate(() => submitFinalShift());
   assert.equal((await localState(page)).shiftAccepted, false);
   assert.equal(database.batch.last_unit, 361);
@@ -1136,7 +1141,7 @@ test('operator keeps independent shifts, parties and dust on lines 2 and 4 and c
     rate_rub_per_kg:1.5, payment_rub:270, dust_kg:0
   });
   assert.deepEqual(closes.find(row => row.line_number === 2).handover_summary, {
-    personal_kg:40, rate_rub_per_kg:1.5, payment_rub:60, dust_kg:2
+    finished_kg:40, personal_kg:40, rate_rub_per_kg:1.5, payment_rub:60, dust_kg:2
   });
   database.reports.push(
     { id:101, event_type:'SHIFT_CLOSE', shift_key:key, line_number:6, operator_name:'ТЕСТ ОПЕРАТОР',
@@ -1155,6 +1160,9 @@ test('operator keeps independent shifts, parties and dust on lines 2 and 4 and c
   const dashboard = await page.context().newPage();
   await dashboard.goto(url + '/docs/dashboard.html');
   await dashboard.evaluate(() => openSupervisorReport('2026-11-27|ДЕНЬ'));
+  const boxLine = dashboard.locator('.report-table tr').filter({ hasText: '№2' });
+  await boxLine.getByText('Итог оператора').click();
+  assert.match(await boxLine.innerText(), /Готовая краска · 40 кг[\s\S]+60,00 ₽/);
   const line = dashboard.locator('.report-table tr').filter({ hasText: '№4' });
   assert.match(await line.innerText(), /80 кг\s+100 кг\s+40 кг\s+60 кг/);
   await line.getByText('Итог оператора').click();
