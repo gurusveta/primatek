@@ -26,10 +26,7 @@ const controlsForLines = () => '<option value="">Все линии</option>' + H
 
 function periodKeyForEvent(row) {
   if (row.shift_key) return row.shift_key;
-  const instant = new Date(row.created_at);
-  const hour = Number(instant.toLocaleTimeString('en-GB',{timeZone:'Europe/Moscow',hour:'2-digit',hourCycle:'h23'}));
-  if (hour < 8) instant.setUTCDate(instant.getUTCDate()-1);
-  return instant.toLocaleDateString('sv-SE',{timeZone:'Europe/Moscow'}) + '|' + (hour >= 8 && hour < 20 ? 'ДЕНЬ' : 'НОЧЬ');
+  return getShiftInfo(new Date(row.created_at)).key;
 }
 
 function reportingRange(from, to) {

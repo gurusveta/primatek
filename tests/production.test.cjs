@@ -150,3 +150,15 @@ test('handover snapshot is saved atomically with the operation and survives a re
   assert.deepEqual(rows.map(row => [Number(row.earning_rate), row.handover_summary, Number(row.total_good_kg)]),
     [[0.5, summary, 0]]);
 });
+
+test('existing unique operation index protects direct acceptance and permits reading its receipt', async () => {
+  const operation = randomUUID();
+  const insert = () => db.query(
+    `insert into shift_reports (operation_id, operator_session_id, line_number, shift_key, event_type, line_status)
+     values ($1,$1,6,'2026-12-01|НОЧЬ','STATUS_CHANGE','РЕМОНТ') returning id`, [operation]);
+  const { rows: [accepted] } = await insert();
+  await assert.rejects(insert(), { code: '23505' });
+  assert.deepEqual((await db.query(
+    'select id from shift_reports where operation_id = $1 and operator_session_id = $1 and line_number = 6',
+    [operation])).rows, [accepted]);
+});

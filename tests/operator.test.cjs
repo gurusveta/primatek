@@ -9,9 +9,9 @@ const sdkURL = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2';
 const cssURL = 'https://cdn.tailwindcss.com';
 const stateKey = 'primatek_local_v2';
 const mockSDK = `
-  async function request(method, table, args) {
+  async function request(method, table, args, signal) {
     const response = await fetch('/test-api', {
-      method: 'POST', body: JSON.stringify({ method, table, args })
+      method: 'POST', body: JSON.stringify({ method, table, args }), signal
     });
     return response.json();
   }
@@ -29,7 +29,7 @@ const mockSDK = `
     gt(key, value) { (this.bounds ||= []).push([key, 'gt', value]); return this; }
     lt(key, value) { (this.bounds ||= []).push([key, 'lt', value]); return this; }
     order(key, options) { if (this.scoreboard || this.lossTimeline) this.sort = options?.ascending === false ? -1 : 1; return this; }
-    abortSignal() { return this; }
+    abortSignal(signal) { this.signal = signal; return this; }
     limit(size) { if (this.scoreboard || this.lossTimeline) this.size = size; return this; }
     range(start, end) { this.window = [start, end + 1]; return this; }
     single() { this.one = true; return this; }
@@ -38,7 +38,7 @@ const mockSDK = `
     update(row) { this.updateRow = row; return this; }
     then(resolve, reject) {
       return request(this.rows ? 'insert' : this.updateRow ? 'update' : 'select',
-        this.table, { filters: this.filters, rows: this.rows, update: this.updateRow, one: this.one, bounds: this.bounds, excluded: this.excluded, alternatives: this.alternatives, window: this.window, sort: this.sort, size: this.size, scoreboard: this.scoreboard, publicEvents: this.publicEvents }).then(resolve, reject);
+        this.table, { filters: this.filters, rows: this.rows, update: this.updateRow, one: this.one, bounds: this.bounds, excluded: this.excluded, alternatives: this.alternatives, window: this.window, sort: this.sort, size: this.size, scoreboard: this.scoreboard, publicEvents: this.publicEvents }, this.signal).then(resolve, reject);
     }
   }
   window.supabase = { createClient: (_, __, options) => {
@@ -131,6 +131,10 @@ function handleRequest({ method, table, args }) {
     if (table === 'batches') {
       database.batch = { id: randomUUID(), opened_at: '2026-11-27T16:00:00Z', ...args.rows[0] };
       return { data: [database.batch] };
+    }
+    if (args.rows.some(row => row.operation_id &&
+        database.reports.some(report => report.operation_id === row.operation_id))) {
+      return { error: { code: '23505' } };
     }
     const rows = args.rows.map(row => ({
       id: database.reports.length + 1, created_at: '2026-11-27T16:32:00Z', ...row
@@ -226,8 +230,22 @@ before(async () => {
     if (pathname === '/test-api') {
       let body = '';
       for await (const chunk of request) body += chunk;
+      const call = JSON.parse(body);
+      if (database.loseHandoverResponse && call.table === 'shift_reports' &&
+          call.method === 'insert' && call.args.rows[0].operation_id) {
+        const loss = database.loseHandoverResponse;
+        if (loss.commit && !loss.committed) {
+          handleRequest(call);
+          loss.committed = true;
+        }
+        // Cut the body after the headers so the browser cannot transparently replay the POST.
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.write('{"data":');
+        setTimeout(() => response.destroy(), 30);
+        return;
+      }
       response.setHeader('content-type', 'application/json');
-      response.end(JSON.stringify(handleRequest(JSON.parse(body))));
+      response.end(JSON.stringify(handleRequest(call)));
     } else if (pathname === '/mock-sdk.js' || pathname === '/mock-css.js') {
       response.setHeader('content-type', 'text/javascript');
       response.end(pathname === '/mock-sdk.js' ? mockSDK : '');
@@ -239,10 +257,11 @@ before(async () => {
           '/docs/production-losses.mjs', '/docs/production-improvement.css'].includes(pathname)) {
       response.setHeader('content-type', pathname.endsWith('.css') ? 'text/css' : 'text/javascript');
       response.end(readFileSync('.' + pathname));
-    } else if (['/', '/index.html', '/sw.js', '/docs/', '/docs/index.html', '/docs/sw.js', '/docs/dust.js', '/docs/dashboard-workspace.js', '/docs/dashboard.html', '/dashboard.html'].includes(pathname)) {
+    } else if (['/', '/index.html', '/sw.js', '/docs/', '/docs/index.html', '/docs/sw.js', '/docs/shift-period.js', '/docs/dust.js', '/docs/dashboard-workspace.js', '/docs/dashboard.html', '/dashboard.html'].includes(pathname)) {
       const file = pathname.endsWith('/') ? pathname + 'index.html' : pathname;
       response.setHeader('content-type', file.endsWith('.html') ? 'text/html; charset=utf-8' : 'text/javascript');
       const origin = 'http://' + request.headers.host;
+      if (pathname === '/docs/' && database?.holdNavigation) await database.holdNavigation;
       const version = file === '/docs/index.html' && database?.previousOperatorFile
         ? database.previousOperatorFile : '.' + file;
       response.end(readFileSync(version, 'utf8')
@@ -268,11 +287,11 @@ after(async () => {
   server?.close();
 });
 
-async function openApp(t, time, { legacy, path = '/docs/', pack = 'box', previousOperatorFile, mobile = false } = {}) {
+async function openApp(t, time, { legacy, path = '/docs/', pack = 'box', previousOperatorFile, mobile = false, timezoneId = 'Europe/Moscow' } = {}) {
   database = fixture(pack);
   database.previousOperatorFile = previousOperatorFile;
   const context = await browser.newContext({
-    timezoneId: 'Europe/Moscow',
+    timezoneId,
     ...(mobile ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } : {})
   });
   t.after(() => context.close());
@@ -295,9 +314,11 @@ async function openApp(t, time, { legacy, path = '/docs/', pack = 'box', previou
 }
 
 async function accept(page, key) {
-  await page.locator('#operatorName').fill('Тест Оператор');
+  await page.waitForFunction(() => batchVerified && !refreshingWork);
   await page.selectOption('#handoverShift', key);
   await page.evaluate(() => selectHandoverStatus('В РАБОТЕ', document.querySelector('.hand-btn')));
+  await page.locator('#operatorName').fill('Тест Оператор');
+  await page.waitForFunction(() => !document.getElementById('btnAcceptHandover').disabled);
   await page.evaluate(() => acceptHandover());
   assert.equal((await localState(page)).shiftAccepted, true);
 }
@@ -1254,4 +1275,209 @@ test('Парето, Исикава и контрольная точка связ
   await page.locator('#production-event-list h3').getByText('Решение по проблеме: Обрыв').waitFor();
   assert.equal(await page.locator('#production-event-list article details').first().getAttribute('open'), '');
   assert.deepEqual(errors, []);
+});
+
+for (const [date, times, previous, incoming] of [
+  ['2026-12-01', ['19:40', '19:59', '20:00', '20:01'], '2026-12-01|ДЕНЬ', '2026-12-01|НОЧЬ'],
+  ['2026-12-02', ['07:40', '07:59', '08:00', '08:01'], '2026-12-01|НОЧЬ', '2026-12-02|ДЕНЬ']
+]) {
+  for (const [index, time] of times.entries()) {
+    test('Moscow handover boundary ' + time + ' on a device in a different timezone', async t => {
+      const { page } = await openApp(t, date + 'T' + time + ':00+03:00', {
+        timezoneId: index % 2 ? 'Asia/Vladivostok' : 'UTC'
+      });
+      const shift = page.locator('#handoverShift');
+      assert.equal(await shift.inputValue(), incoming);
+      assert.match(await shift.locator('option:checked').innerText(), /\d{4}-\d{2}-\d{2} \(МСК\)/);
+      if (index < 2) assert.equal(await shift.locator('option').first().getAttribute('value'), previous);
+      const [plan_date, type] = incoming.split('|');
+      database.plans = [{ plan_date, shift: type, line_number: 6, plan_kg: 3600 }];
+      database.reports = [{ line_number: 6, event_type: 'PRODUCTION', shift_key: previous, total_good_kg: 3100 }];
+      await accept(page, incoming);
+      const accepted = await localState(page);
+      await page.waitForFunction(() => document.getElementById('linePlanPercent').innerText === '0%');
+      await page.reload();
+      await page.waitForFunction(() => local.shiftAccepted && !refreshingWork && planRequests.size === 0 && !dustSync);
+      if (index < 2) await page.clock.fastForward((index ? 1 : 20) * 60000 + 1000);
+      await page.reload();
+      await page.waitForFunction(() => document.getElementById('linePlanPercent').innerText === '0%');
+      await page.waitForFunction(() => !refreshingWork && planRequests.size === 0 && !dustSync);
+      assert.equal((await localState(page)).shiftKey, incoming);
+      assert.equal((await localState(page)).sessionId, accepted.sessionId);
+      assert.equal(await page.locator('#statDonePlan').innerText(), '0 кг');
+    });
+  }
+}
+
+test('open handover form requires confirmation again when the outgoing selection expires during a request', async t => {
+  const { page } = await openApp(t, '2026-12-01T19:59:49+03:00');
+  let release, started;
+  const startedRead = new Promise(resolve => { started = resolve; });
+  const blockedRead = new Promise(resolve => { release = resolve; });
+  await page.route('**/test-api', async route => {
+    if (route.request().postDataJSON().table === 'batches') { started(); await blockedRead; }
+    await route.continue();
+  });
+  await page.selectOption('#handoverShift', '2026-12-01|ДЕНЬ');
+  await page.evaluate(() => selectHandoverStatus('В РАБОТЕ', document.querySelector('.hand-btn')));
+  await page.locator('#operatorName').fill('Тест Оператор');
+  const attempt = page.evaluate(() => acceptHandover());
+  try {
+    await startedRead;
+    await page.clock.setSystemTime(new Date('2026-12-01T20:00:00+03:00'));
+  } finally { release(); }
+  await attempt;
+  assert.equal(database.reports.length, 0);
+  assert.equal(await page.locator('#handoverShift').inputValue(), '2026-12-01|НОЧЬ');
+  await accept(page, '2026-12-01|НОЧЬ');
+});
+
+for (const committed of [false, true]) {
+  test('uncertain handover survives restart with original session, committed=' + committed, async t => {
+    const { page } = await openApp(t, '2026-12-01T19:40:00+03:00');
+    database.loseHandoverResponse = { commit: committed };
+    await page.evaluate(() => selectHandoverStatus('В РАБОТЕ', document.querySelector('.hand-btn')));
+    await page.locator('#operatorName').fill('Тест Оператор');
+    await page.waitForFunction(() => !document.getElementById('btnAcceptHandover').disabled);
+    await page.evaluate(() => acceptHandover());
+    const pending = (await localState(page)).pendingHandover;
+    assert.ok(pending, await page.locator('#primatekNoticeText').innerText());
+    assert.equal(database.reports.length, Number(committed));
+    database.loseHandoverResponse = null;
+    await page.clock.setSystemTime(new Date('2026-12-01T20:01:00+03:00'));
+    await page.reload();
+    await page.waitForFunction(() => local.shiftAccepted && batchVerified && !refreshingWork);
+    assert.equal((await localState(page)).sessionId, pending.report.operator_session_id);
+    assert.equal(database.reports.length, 1);
+    assert.equal(database.reports[0].operation_id, pending.report.operation_id);
+    assert.equal(database.requests.filter(r => r.method === 'insert' && r.table === 'shift_reports').length, 1);
+  });
+}
+
+test('parallel tabs restore the same accepted session and drafts from history', async t => {
+  const { page, context } = await openApp(t, '2026-12-01T19:40:00+03:00');
+  const second = await context.newPage();
+  await second.clock.install({ time: new Date('2026-12-01T19:40:00+03:00') });
+  await second.goto(url + '/docs/');
+  await second.waitForFunction(() => batchVerified && !refreshingWork);
+  for (const tab of [page, second]) {
+    await tab.locator('#operatorName').fill('Тест Оператор');
+    await tab.evaluate(() => {
+      local.handoverStatus = 'В РАБОТЕ';
+      checkHandoverReady();
+    });
+  }
+  await Promise.allSettled([page, second].map(tab => tab.evaluate(() => acceptHandover())));
+  await Promise.all([page, second].map(tab => tab.waitForFunction(() => local.shiftAccepted && !refreshingWork)));
+  assert.equal(database.reports.length, 1);
+  assert.equal((await localState(second)).sessionId, (await localState(page)).sessionId);
+  await second.goto(url + '/docs/dashboard.html');
+  await page.locator('#boxUnitInput').fill('362');
+  await second.goBack();
+  await second.waitForFunction(() => local.shiftAccepted && document.getElementById('boxUnitInput').value === '362');
+  const diagnostics = await second.evaluate(() => JSON.parse(localStorage.getItem('primatek_operator_navigation_v1')));
+  assert.ok(diagnostics.some(entry => entry.reason === 'shared_state_changed'));
+  assert.ok(diagnostics.every(entry => Object.keys(entry).sort().join(',') === 'at,line,reason,version'));
+});
+
+test('warm Service Worker restores the operator screen when navigation hangs', async t => {
+  const { page } = await openApp(t, '2026-12-01T19:40:00+03:00');
+  await accept(page, '2026-12-01|НОЧЬ');
+  await page.evaluate(() => navigator.serviceWorker.ready.then(() => true));
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+  let release;
+  database.holdNavigation = new Promise(resolve => { release = resolve; });
+  try {
+    await page.reload({ timeout: 6000 });
+    assert.equal((await localState(page)).shiftAccepted, true);
+    assert.equal(await page.locator('#workArea').evaluate(node => node.classList.contains('hidden')), false);
+  } finally { release(); }
+});
+
+test('active shift opens during a stalled batch request and concurrent plan requests coalesce', async t => {
+  const { page } = await openApp(t, '2026-12-01T19:40:00+03:00');
+  await accept(page, '2026-12-01|НОЧЬ');
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route('**/test-api', async route => {
+    if (route.request().postDataJSON().table === 'batches') await held;
+    await route.continue().catch(() => {});
+  });
+  try {
+    await page.reload();
+    await page.waitForFunction(() => refreshingWork && !batchVerified);
+    assert.equal(await page.locator('#workArea').evaluate(node => node.classList.contains('hidden')), false);
+    await page.locator('#boxUnitInput').fill('360');
+    await page.evaluate(() => sendCheckpoint());
+    assert.equal(database.reports.length, 1);
+    assert.match(await page.locator('#connectionStatus').innerText(), /Синхронизация/);
+  } finally { release(); }
+  await page.waitForFunction(() => batchVerified && !refreshingWork && planRequests.size === 0);
+  const plans = () => database.requests.filter(request => request.table === 'shift_plans').length;
+  const count = plans();
+  assert.equal(await page.evaluate(async () => {
+    const previous = loadPlanFromCloud();
+    const competing = loadPlanFromCloud();
+    await Promise.all([previous, competing]);
+    return previous === competing;
+  }), true);
+  assert.equal(plans() - count, 1);
+});
+
+test('a late successful insert is recovered after a duplicate response', async t => {
+  const { page } = await openApp(t, '2026-12-01T19:40:00+03:00');
+  let original;
+  await page.route('**/test-api', async route => {
+    const { method, table, args } = route.request().postDataJSON();
+    if (table !== 'shift_reports' || method !== 'insert') return route.continue();
+    if (!original) {
+      original = args.rows[0];
+      return route.abort('failed');
+    }
+    handleRequest({ method, table, args: { ...args, rows: [original] } });
+    return route.continue();
+  });
+  await page.evaluate(() => selectHandoverStatus('В РАБОТЕ', document.querySelector('.hand-btn')));
+  await page.locator('#operatorName').fill('Тест Оператор');
+  await page.evaluate(() => acceptHandover());
+  assert.equal(database.reports.length, 0);
+  await page.evaluate(() => acceptHandover());
+  assert.equal(database.reports.length, 1);
+  assert.equal((await localState(page)).sessionId, original.operator_session_id);
+});
+
+test('the first half-hour option updates before an untouched form can submit its old default', async t => {
+  const { page } = await openApp(t, '2026-12-01T19:29:55+03:00');
+  assert.equal(await page.locator('#handoverShift').inputValue(), '2026-12-01|ДЕНЬ');
+  await page.evaluate(() => selectHandoverStatus('В РАБОТЕ', document.querySelector('.hand-btn')));
+  await page.locator('#operatorName').fill('Тест Оператор');
+  await page.clock.setSystemTime(new Date('2026-12-01T19:30:00+03:00'));
+  await page.evaluate(() => acceptHandover());
+  assert.equal(database.reports.length, 0);
+  assert.equal(await page.locator('#handoverShift').inputValue(), '2026-12-01|НОЧЬ');
+  await accept(page, '2026-12-01|НОЧЬ');
+});
+
+test('batch timeout keeps local state and schedules a bounded recovery', async t => {
+  const { page } = await openApp(t, '2026-12-01T19:40:00+03:00');
+  await accept(page, '2026-12-01|НОЧЬ');
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  let blocked = true;
+  await page.route('**/test-api', async route => {
+    if (blocked && route.request().postDataJSON().table === 'batches') await held;
+    await route.continue().catch(() => {});
+  });
+  try {
+    await page.reload();
+    await page.waitForFunction(() => refreshingWork && !batchVerified);
+    await page.locator('#boxUnitInput').fill('362');
+    await page.waitForFunction(() => !refreshingWork && !batchVerified, null, { timeout: 12000 });
+    assert.equal((await localState(page)).shiftAccepted, true);
+    assert.equal(await page.locator('#boxUnitInput').inputValue(), '362');
+    assert.match(await page.locator('#connectionStatus').innerText(), /не подтверждена/);
+  } finally { blocked = false; release(); }
+  await page.clock.fastForward(31000);
+  await page.waitForFunction(() => batchVerified && !refreshingWork);
+  assert.equal(await page.locator('#boxUnitInput').inputValue(), '362');
 });

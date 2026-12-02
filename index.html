@@ -89,6 +89,8 @@
 
 <main class="p-3 max-w-md mx-auto space-y-3">
 
+  <div id="connectionStatus" role="status" aria-live="polite" class="text-xs text-[#8fa0c2]">Проверяем подключение…</div>
+
   <!-- ПРИЁМКА -->
   <div id="handoverSection" class="bg-[#131c31] border border-[#233152] rounded-2xl p-4 shadow-lg space-y-3">
     <h2 class="text-xs font-extrabold text-[#38bdf8] uppercase tracking-wider">Приём смены и выбор линии</h2>
@@ -412,6 +414,7 @@
 </div>
 
 <script src="./docs/dust.js"></script>
+<script src="./docs/shift-period.js"></script>
 <script>
 const SUPABASE_URL = "https://oqhrzruxubqthqyxmdcg.supabase.co";
 const SUPABASE_KEY = "sb_publishable_m5YmzYjW1BpotrbaRpCdgA__kYvilf3";
@@ -420,7 +423,24 @@ const EARNING_RATE = 0.5;
 const UNIT_WEIGHT = 20;
 const COMP_NAMES = { comp1: '1 п/ф', comp2: '2 п/ф', finished: 'Готовая краска' };
 
-const client = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const client = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+  global: { fetch: boundedFetch }
+});
+
+async function boundedFetch(input, init = {}) {
+  const controller = new AbortController();
+  const upstream = init.signal || input.signal;
+  const abort = () => controller.abort(upstream.reason);
+  if (upstream?.aborted) abort();
+  else upstream?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    upstream?.removeEventListener('abort', abort);
+  }
+}
 
 const PRIMATEK_PIN_SESSION_KEY = 'primatek_pin_verified_v1';
 function initPinGate() {
@@ -475,7 +495,19 @@ let local = JSON.parse(localStorage.getItem('primatek_local_v2')) || {
   lineStatus: 'В РАБОТЕ', repairReason: '', defects: [], dust: [], planKg: 0,
   shiftKey: null, shiftStartISO: null
 };
-function saveLocal() { localStorage.setItem('primatek_local_v2', JSON.stringify(local)); }
+const stateStorageKey = 'primatek_local_v2';
+let storedState = localStorage.getItem(stateStorageKey);
+function stateIsCurrent() {
+  return localStorage.getItem(stateStorageKey) === storedState;
+}
+
+function saveLocal() {
+  if (!stateIsCurrent()) return false;
+  const value = JSON.stringify(local);
+  localStorage.setItem(stateStorageKey, value);
+  storedState = value;
+  return true;
+}
 
 // ===== Серверная правда =====
 let batch = null;          // открытая партия линии из таблицы batches
@@ -504,58 +536,125 @@ function getReportPeriod() {
 }
 
 // ===== Окно смены =====
-function getShiftInfo(now = new Date()) {
-  const h = now.getHours();
-  let start = new Date(now), end = new Date(now), name = 'ДЕНЬ';
-  if (h >= 8 && h < 20) { start.setHours(8,0,0,0); end.setHours(20,0,0,0); }
-  else if (h >= 20) { name='НОЧЬ'; start.setHours(20,0,0,0); end.setDate(end.getDate()+1); end.setHours(8,0,0,0); }
-  else { name='НОЧЬ'; start.setDate(start.getDate()-1); start.setHours(20,0,0,0); end.setHours(8,0,0,0); }
-  const d = `${start.getFullYear()}-${String(start.getMonth()+1).padStart(2,'0')}-${String(start.getDate()).padStart(2,'0')}`;
-  return { start, end, name, planDate: d, key: `${d}|${name}` };
+function handoverPeriods(now = new Date()) {
+  const current = getShiftInfo(now);
+  const next = getShiftInfo(current.end);
+  const suggested = current.end - now <= 30 * 60 * 1000 ? next : current;
+  return { current, next, suggested };
+}
+
+function handoverOption({ name, planDate, key }) {
+  const option = new Option(name, key);
+  option.append(' · ' + planDate + ' (МСК)');
+  return option;
 }
 
 function renderHandoverPeriods() {
-  const current = getShiftInfo();
-  const next = getShiftInfo(current.end);
+  const { current, next, suggested } = handoverPeriods();
   const select = document.getElementById('handoverShift');
-  select.replaceChildren(...[current, next].map(period => {
-    const option = document.createElement('option');
-    option.value = period.key;
-    option.textContent = period.name;
-    option.append(' · ' + period.planDate);
-    return option;
-  }));
+  select.replaceChildren(...[current, next].map(handoverOption));
+  select.value = suggested.key;
+}
+
+function refreshHandoverDefault() {
+  if (local.shiftAccepted || local.pendingHandover || busy) return;
+  const { current, next, suggested } = handoverPeriods();
+  const select = document.getElementById('handoverShift');
+  const selected = select.value;
+  const explicit = select.dataset.explicit === 'true';
+  if (select.options[0]?.value !== current.key || select.options[1]?.value !== next.key) {
+    renderHandoverPeriods();
+  }
+  if (explicit && (selected === current.key || selected === next.key)) {
+    select.value = selected;
+  } else {
+    delete select.dataset.explicit;
+    select.value = suggested.key;
+  }
+}
+
+function readHandoverPeriod(key) {
+  const { current, next, suggested } = handoverPeriods();
+  const explicit = document.getElementById('handoverShift').dataset.explicit === 'true';
+  const period = explicit || key === suggested.key
+    ? [current, next].find(item => item.key === key) : null;
+  if (!period) {
+    delete document.getElementById('handoverShift').dataset.explicit;
+    renderHandoverPeriods();
+    showNotice('Период смены изменился. Проверьте дату и тип смены, затем подтвердите приёмку.', 'warning');
+  }
+  return period;
+}
+
+function recordOperatorRoute(reason) {
+  try {
+    const key = 'primatek_operator_navigation_v1';
+    const history = JSON.parse(localStorage.getItem(key) || '[]');
+    history.push({ reason, line: local.line, at: new Date().toISOString(), version: 'shift-stability-1' });
+    localStorage.setItem(key, JSON.stringify(history.slice(-30)));
+  } catch {
+    // Diagnostic storage must not interrupt operator work.
+  }
+}
+
+function reconcileTabState() {
+  if (stateIsCurrent()) return false;
+  recordOperatorRoute('shared_state_changed');
+  location.reload();
+  return true;
+}
+
+function updateConnectionStatus() {
+  const label = !navigator.onLine ? 'Нет сети. Локальные данные доступны.'
+    : local.pendingHandover ? 'Приёмка ожидает подтверждения сервера.'
+    : refreshingWork || busy ? 'Синхронизация с сервером…'
+    : batchVerified ? 'Связь с сервером подтверждена.'
+    : 'Связь с сервером не подтверждена. Ожидаем повторной проверки.';
+  document.getElementById('connectionStatus').textContent = label;
+}
+
+function serverReady() {
+  return !reconcileTabState() && navigator.onLine && batchVerified && !refreshingWork && !busy;
 }
 
 async function refreshWorkSession() {
-  if (busy || refreshingWork || !navigator.onLine) return;
+  if (busy || refreshingWork || !navigator.onLine || reconcileTabState()) return;
+  if (local.pendingHandover) return acceptHandover();
   refreshingWork = true;
+  updateConnectionStatus();
   try {
     if (local.pendingProduction) {
       await resolvePendingProduction();
       if (!local.shiftAccepted) return;
     }
-    if (await refreshBatch() && local.shiftAccepted) {
+    const verified = await refreshBatch();
+    if (verified && local.shiftAccepted) {
+      void loadPlanFromCloud();
       await restoreMySession();
-      await loadPlanFromCloud();
-    } else if (local.shiftAccepted) {
-      batchVerified = false;
     }
-  } finally { refreshingWork = false; }
+  } finally {
+    refreshingWork = false;
+    updateConnectionStatus();
+    checkHandoverReady();
+  }
 }
 
-window.onload = async () => {
+document.addEventListener('DOMContentLoaded', () => {
   renderLines();
   updateShiftBadge();
-  const today = new Date().toISOString().slice(0,10);
+  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Moscow' });
   document.getElementById('customDateFrom').value = today;
   document.getElementById('customDateTo').value = today;
 
   if (!local.shiftAccepted) {
+    recordOperatorRoute(local.pendingHandover ? 'acceptance_pending' : 'no_active_shift_on_line');
     local.operator = '';
     renderHandoverPeriods();
+    document.getElementById('handoverShift').addEventListener('change', event => {
+      event.target.dataset.explicit = 'true';
+    });
     document.getElementById('operatorName').addEventListener('input', checkHandoverReady);
-    await refreshBatch();
+    updateHandoverControls();
   } else {
     batch = local.cachedBatch || null;
     importLegacyDust();
@@ -563,18 +662,36 @@ window.onload = async () => {
     myDeltaKg = Number(local.confirmedKg) || 0;
     document.getElementById('operatorName').value = local.operator;
     enterWorkMode();
-    await refreshWorkSession();
   }
   startDustSync();
-  window.addEventListener('online', refreshWorkSession);
-  window.addEventListener('pageshow', event => { if (event.persisted) refreshWorkSession(); });
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) refreshWorkSession();
+  const resume = () => {
+    if (reconcileTabState()) return;
+    refreshHandoverDefault();
+    updateConnectionStatus();
+    updateHandoverControls();
+    if (local.shiftAccepted || !batchVerified || local.pendingHandover) void refreshWorkSession();
+  };
+  window.addEventListener('online', resume);
+  window.addEventListener('offline', () => {
+    batchVerified = false;
+    updateConnectionStatus();
+    updateHandoverControls();
   });
-  setInterval(updateShiftBadge, 60000);
+  window.addEventListener('storage', event => {
+    if (event.key === stateStorageKey || event.key === null) reconcileTabState();
+  });
+  window.addEventListener('pageshow', event => { if (event.persisted) resume(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) resume(); });
+  setInterval(() => {
+    updateShiftBadge();
+    refreshHandoverDefault();
+    if (!batchVerified || local.pendingHandover) void refreshWorkSession();
+  }, 30000);
+  setInterval(() => { if (local.shiftAccepted) void loadPlanFromCloud(); }, 60000);
   startOperatorRealtime();
-  setInterval(() => { if (local.shiftAccepted) loadPlanFromCloud(); }, 60000);
-};
+  updateConnectionStatus();
+  void refreshWorkSession();
+});
 
 
 function getMascotAsset(message, kind) {
@@ -628,7 +745,7 @@ function renderLines() {
 }
 
 async function selectLine(num) {
-  if (local.shiftAccepted || busy) return;
+  if (local.shiftAccepted || local.pendingHandover || busy || refreshingWork || reconcileTabState()) return;
   local.line = num; saveLocal(); renderLines();
   await refreshBatch();
   checkHandoverReady();
@@ -671,7 +788,7 @@ async function refreshBatch() {
   batchVerified = false;
   try {
     const { data, error } = await client.from('batches')
-      .select('*').eq('line_number', line).eq('status', 'open').limit(1);
+      .select('*').eq('line_number', line).eq('status', 'open').limit(1).abortSignal(AbortSignal.timeout(8000));
     if (line !== local.line) return false;
     if (error) throw error;
     batch = data?.[0] || null;
@@ -693,6 +810,7 @@ async function refreshBatch() {
     }
     batchVerified = true;
     renderFoundBatch();
+    checkHandoverReady();
     updateBatchUI();
     return true;
   } catch (error) {
@@ -763,7 +881,8 @@ function personalStartBase(key, snapshot) {
 }
 
 function selectHandoverStatus(status, btn) {
-  local.handoverStatus = status; saveLocal();
+  if (busy || local.pendingHandover) return;
+  local.handoverStatus = status;
   document.querySelectorAll('.hand-btn').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
   document.getElementById('handoverRepairWrap').classList.toggle('hidden', status !== 'РЕМОНТ');
@@ -772,82 +891,140 @@ function selectHandoverStatus(status, btn) {
 
 function checkHandoverReady() {
   const name = document.getElementById('operatorName').value.trim();
-  let ok = name && local.handoverStatus;
+  if (local.pendingHandover) {
+    document.getElementById('btnAcceptHandover').disabled = busy || !navigator.onLine;
+    return;
+  }
+  let ok = !busy && !refreshingWork && navigator.onLine && batchVerified && name && local.handoverStatus;
   if (local.handoverStatus === 'РЕМОНТ' && !document.getElementById('handoverRepairReason').value) ok = false;
   document.getElementById('btnAcceptHandover').disabled = !ok;
 }
 
 async function acceptHandover() {
-  if (busy || local.shiftAccepted) return;
+  if (busy || refreshingWork || local.shiftAccepted || !navigator.onLine) return;
+  if (!stateIsCurrent()) { reconcileTabState(); return; }
+  // Serialize acceptance in tabs of the same installed app or browser profile.
+  if (navigator.locks) {
+    return navigator.locks.request('primatek-handover', { ifAvailable: true }, lock => {
+      if (lock) return runHandover();
+    });
+  }
+  return runHandover();
+}
+
+async function readHandoverReceipt(report) {
+  const { data, error } = await client.from('shift_reports').select('id')
+    .eq('operation_id', report.operation_id)
+    .eq('operator_session_id', report.operator_session_id)
+    .eq('line_number', report.line_number).maybeSingle().abortSignal(AbortSignal.timeout(8000));
+  if (error) throw error;
+  return data;
+}
+
+async function runHandover() {
+  if (busy || local.shiftAccepted || !stateIsCurrent()) { reconcileTabState(); return; }
   busy = true;
   const btn = document.getElementById('btnAcceptHandover');
-  btn.innerText = 'Отправка...'; btn.disabled = true;
+  btn.innerText = 'Проверяем приёмку…';
+  btn.disabled = true;
   try {
-    const enteredStarts = readHandoverProductionStarts();
-    if (enteredStarts === false) { btn.innerText = 'ПРИНЯТЬ СМЕНУ'; checkHandoverReady(); return; }
-    if (!await refreshBatch()) throw new Error('Ошибка чтения партии');
-    if (batch && (!enteredStarts || String(enteredStarts.batchId) !== String(batch.id))) {
-      showNotice('На линии изменилась открытая партия. Проверьте начальные номера и примите смену ещё раз.', 'warning');
-      btn.innerText = 'ПРИНЯТЬ СМЕНУ'; checkHandoverReady(); return;
+    let attempt = local.pendingHandover;
+    const recovering = Boolean(attempt);
+    let accepted;
+    if (attempt) {
+      accepted = await readHandoverReceipt(attempt.report);
+    } else {
+      const selectedKey = document.getElementById('handoverShift').value;
+      if (!readHandoverPeriod(selectedKey)) return;
+      const operator = document.getElementById('operatorName').value.trim().toUpperCase();
+      const status = local.handoverStatus;
+      const reason = status === 'РЕМОНТ' ? document.getElementById('handoverRepairReason').value : null;
+      if (!operator || !status || (status === 'РЕМОНТ' && !reason)) return;
+      const enteredStarts = readHandoverProductionStarts();
+      if (enteredStarts === false || !batchVerified) return;
+      if (!await refreshBatch()) throw new Error('Ошибка чтения партии');
+      if (batch && (!enteredStarts || String(enteredStarts.batchId) !== String(batch.id))) {
+        showNotice('На линии изменилась открытая партия. Проверьте начальные номера и примите смену ещё раз.', 'warning');
+        return;
+      }
+      if (batch && enteredStarts && String(enteredStarts.batchId) === String(batch.id)) {
+        for (const key of Object.keys(enteredStarts).filter(k => k !== 'batchId')) {
+          const last = Number(batch[key === 'unit' ? 'last_unit' : 'last_' + key] || 0);
+          if (enteredStarts[key] <= last) throw new Error('Пока вы принимали смену, счётчик партии изменился. Проверьте начальные номера и примите смену ещё раз.');
+        }
+      }
+      const period = readHandoverPeriod(selectedKey);
+      if (!period || document.getElementById('handoverShift').value !== selectedKey) return;
+      const id = crypto.randomUUID();
+      attempt = {
+        report: {
+          operation_id: id, operator_session_id: id,
+          line_number: local.line, operator_name: operator, event_type: 'STATUS_CHANGE',
+          line_status: status, repair_reason: reason,
+          batch_id: batch?.id ?? null, batch_number: batch?.batch_number ?? null,
+          ral_color: batch?.ral_color ?? null, package_type: batch?.package_type ?? null,
+          shift_key: period.key
+        },
+        starts: batch ? enteredStarts : null, batch, start: period.start.toISOString()
+      };
+      local.pendingHandover = attempt;
+      if (!saveLocal()) { reconcileTabState(); return; }
     }
-    if (batch && enteredStarts && String(enteredStarts.batchId) === String(batch.id)) {
-      for (const key of Object.keys(enteredStarts).filter(k => k !== 'batchId')) {
-        const last = Number(batch[key === 'unit' ? 'last_unit' : 'last_' + key] || 0);
-        if (enteredStarts[key] <= last) throw new Error('Пока вы принимали смену, счётчик партии изменился. Проверьте начальные номера и примите смену ещё раз.');
+
+    if (!accepted) {
+      const result = await client.from('shift_reports').insert([attempt.report]).select('id').single().abortSignal(AbortSignal.timeout(8000));
+      if (result.error?.code === '23505') {
+        // A concurrent retry may have committed between the lookup and insert.
+        accepted = await readHandoverReceipt(attempt.report);
+        if (!accepted) throw result.error;
+      } else {
+        if (result.error) throw result.error;
+        accepted = result.data;
       }
     }
-    const selectedKey = document.getElementById('handoverShift').value;
-    const current = getShiftInfo();
-    const si = [current, getShiftInfo(current.end)].find(period => period.key === selectedKey);
-    if (!si) {
-      renderHandoverPeriods();
-      throw new Error('Выбранный период больше недоступен');
-    }
-    local.operator = document.getElementById('operatorName').value.trim().toUpperCase();
-    local.lineStatus = local.handoverStatus;
-    local.repairReason = local.handoverStatus === 'РЕМОНТ' ? document.getElementById('handoverRepairReason').value : '';
-    local.shiftKey = si.key;
-    local.sessionId = crypto.randomUUID();
-    delete local.dustLegacySession;
-    local.shiftStartISO = si.start.toISOString();
-    local.productionStarts = batch ? (enteredStarts || null) : null;
+    if (!accepted || !stateIsCurrent()) { reconcileTabState(); return; }
 
-    // База: последние номера на момент приёмки = моя отправная точка
+    const { report } = attempt;
+    batchVerified = batchVerified && !recovering;
+    batch = attempt.batch;
     sentSnapshot = batch ? snapshotOf(batch) : null;
     if (batch) activeComp = batch.active_component || 'comp1';
-
-    if (local.lineStatus === 'РЕМОНТ') {
-      local.repairEventId = await ensureRepairEvent(local.repairReason || null);
-    } else {
-      const { error } = await client.from('shift_reports').insert([{
-        line_number: local.line, operator_name: local.operator, event_type: 'STATUS_CHANGE',
-        line_status: local.lineStatus,
-        batch_id: batch ? batch.id : null, batch_number: batch ? batch.batch_number : null,
-        ral_color: batch ? batch.ral_color : null, package_type: batch ? batch.package_type : null,
-        shift_key: si.key, operator_session_id: local.sessionId
-      }]);
-      if (error) throw error;
-      local.repairEventId = null;
-    }
-
-    local.shiftAccepted = true;
-    local.cachedBatch = batch;
-    local.unitDrafts = {};
-    local.closeDrafts = {};
-    local.adjustmentsBatchId = null;
+    delete local.dustLegacySession;
+    delete local.pendingHandover;
+    Object.assign(local, {
+      operator: report.operator_name, lineStatus: report.line_status, repairReason: report.repair_reason || '',
+      repairEventId: report.line_status === 'РЕМОНТ' ? accepted.id : null,
+      shiftKey: report.shift_key, sessionId: report.operator_session_id, shiftStartISO: attempt.start,
+      productionStarts: attempt.starts, shiftAccepted: true, cachedBatch: batch, unitDrafts: {},
+      closeDrafts: {}, adjustmentsBatchId: null, defects: [], dust: [], confirmedKg: 0
+    });
     myDeltaKg = 0;
-    local.defects = [];
-    local.dust = [];
-    local.confirmedKg = 0;
     saveLocal();
     enterWorkMode();
-    loadPlanFromCloud();
-  } catch (err) {
-    console.error('Ошибка приёма смены:', err);
-    showNotice('Не удалось принять смену. Проверьте соединение и попробуйте ещё раз.');
-    local.shiftAccepted = false; saveLocal();
-    btn.innerText = 'ПРИНЯТЬ СМЕНУ'; btn.disabled = false;
-  } finally { busy = false; }
+    void loadPlanFromCloud();
+  } catch (error) {
+    console.error('Ошибка приёма смены:', error);
+    showNotice(local.pendingHandover
+      ? 'Приёмка ожидает подтверждения. Повторите проверку, когда появится связь.'
+      : 'Не удалось принять смену. Проверьте соединение и попробуйте ещё раз.');
+  } finally {
+    busy = false;
+    updateHandoverControls();
+    updateConnectionStatus();
+    if (local.shiftAccepted && !batchVerified) void refreshWorkSession();
+  }
+}
+
+function updateHandoverControls() {
+  const pending = local.pendingHandover;
+  const select = document.getElementById('handoverShift');
+  if (pending && select.value !== pending.report.shift_key) {
+    const [date, name] = pending.report.shift_key.split('|');
+    select.replaceChildren(handoverOption({ name, planDate: date, key: pending.report.shift_key }));
+  }
+  select.disabled = Boolean(pending);
+  document.getElementById('btnAcceptHandover').innerText = pending ? 'ПРОВЕРИТЬ ПРИЁМКУ' : 'ПРИНЯТЬ СМЕНУ';
+  checkHandoverReady();
 }
 
 function snapshotOf(b) {
@@ -875,7 +1052,7 @@ async function restoreMySession() {
         .eq('shift_key', local.shiftKey);
       if (local.sessionId && !local.dustLegacySession) query = query.eq('operator_session_id', local.sessionId);
       const { data, error } = await query.order('created_at', { ascending: false })
-        .order('id', { ascending: false }).range(offset, offset + pageSize - 1);
+        .order('id', { ascending: false }).range(offset, offset + pageSize - 1).abortSignal(AbortSignal.timeout(8000));
       if (error) throw error;
       const page = data || [];
       const lastClose = page.findIndex(row => row.event_type === 'SHIFT_CLOSE');
@@ -930,6 +1107,7 @@ function highlightStatusButtons() {
 
 async function setLineStatus(status, btn) {
   if (!local.shiftAccepted || local.pendingProduction) return;
+  if (!serverReady()) { showNotice('Дождитесь подтверждения связи с сервером.', 'warning'); return; }
   local.lineStatus = status;
   saveLocal();
   highlightStatusButtons(); updateCompactBar();
@@ -951,6 +1129,7 @@ async function setLineStatus(status, btn) {
 }
 
 async function submitRepairReason() {
+  if (!serverReady()) { showNotice('Дождитесь подтверждения связи с сервером.', 'warning'); return; }
   const reason = document.getElementById('repairReasonSelect').value;
   if (!reason) return;
   try {
@@ -1069,7 +1248,7 @@ function setNewBatchPack(type, btn) {
 }
 
 async function confirmOpenBatch() {
-  if (!navigator.onLine || !batchVerified || refreshingWork || local.pendingProduction) { showNotice('Проверьте соединение.', 'warning'); return; }
+  if (!serverReady() || local.pendingProduction) { showNotice('Проверьте соединение.', 'warning'); return; }
   if (busy) return;
   const bNum = document.getElementById('newBatchNum').value.trim();
   const productCode = document.getElementById('newProductCode').value.trim();
@@ -1182,7 +1361,7 @@ function highlightCompButtons() {
 async function setComponent(comp, btn) {
   if (busy || refreshingWork || local.pendingProduction || !batch || batch.package_type !== 'mix') return;
   // Перед переключением сохраняем введённый номер текущего компонента, если он больше серверного
-  if (batchVerified && navigator.onLine) await flushCurrentInputIfNeeded();
+  if (serverReady()) await flushCurrentInputIfNeeded();
   if (local.pendingProduction) return;
   activeComp = comp;
   (local.activeComponents ||= {})[batch.id] = comp;
@@ -1190,7 +1369,7 @@ async function setComponent(comp, btn) {
   highlightCompButtons();
   fillUnitInputs();
   onUnitInput();
-  if (batchVerified && navigator.onLine) {
+  if (serverReady()) {
     try {
       const { error } = await client.from('batches').update({ active_component: comp }).eq('id', batch.id);
       if (error) throw error;
@@ -1276,8 +1455,9 @@ function calculateProduction() {
 
 // ===== Отправка дельты (PRODUCTION / PARTY_CLOSE / SHIFT_CLOSE) =====
 async function pushDelta(eventType, closeOpts = null) {
-  if (!local.shiftAccepted || refreshingWork) return false;
+  if (!local.shiftAccepted || refreshingWork || reconcileTabState()) return false;
   if (local.pendingProduction) {
+    if (!navigator.onLine) return false;
     if (local.pendingProduction.report.event_type !== eventType) {
       showNotice('Данные ожидают подтверждения. Повторите предыдущую отправку.', 'warning');
       return false;
@@ -1360,7 +1540,7 @@ async function pushDelta(eventType, closeOpts = null) {
   local.pendingProduction = {
     id: crypto.randomUUID(), report: payload, expected: batch ? snapshotOf(batch) : null, update
   };
-  saveLocal();
+  if (!saveLocal()) { reconcileTabState(); return false; }
   return resolvePendingProduction();
 }
 
@@ -1371,7 +1551,7 @@ async function resolvePendingProduction() {
     const { error } = await client.rpc('record_operator_production', {
       p_operation_id: operation.id, p_report: operation.report,
       p_expected: operation.expected, p_update: operation.update
-    });
+    }).abortSignal(AbortSignal.timeout(8000));
     if (error) throw error;
   } catch (error) {
     console.error('Ошибка отправки данных:', error);
@@ -1416,6 +1596,7 @@ async function resolvePendingProduction() {
   renderDefects();
   renderDust();
   if (event === 'SHIFT_CLOSE') {
+    recordOperatorRoute('handover_completed');
     showNotice('Смена сдана!' + (batchId ? ' Партия остаётся открытой для следующего оператора.' : ''));
     closeModal('modalSummary');
     setTimeout(() => location.reload(), 1200);
@@ -1632,20 +1813,29 @@ async function loadStats() {
   } catch(e){ console.error(e); }
 }
 
-let planRequest = 0;
+const planRequests = new Map();
 
-async function loadPlanFromCloud() {
-  const request = ++planRequest;
-  const si = getReportPeriod();
+function loadPlanFromCloud() {
+  if (!navigator.onLine || !stateIsCurrent()) return;
+  const period = getReportPeriod();
   const line = local.line;
+  const sessionId = local.sessionId;
+  const key = JSON.stringify([line, period.key, sessionId]);
+  if (!planRequests.has(key)) {
+    planRequests.set(key, fetchLinePlan(period, line, sessionId).finally(() => planRequests.delete(key)));
+  }
+  return planRequests.get(key);
+}
+
+async function fetchLinePlan(si, line, sessionId) {
   try {
     const [plan, lineKg] = await Promise.all([
       client.from('shift_plans').select('plan_kg')
-        .eq('plan_date', si.planDate).eq('shift', si.name).eq('line_number', line).limit(1),
+        .eq('plan_date', si.planDate).eq('shift', si.name).eq('line_number', line).limit(1).abortSignal(AbortSignal.timeout(8000)),
       readLineProduction(line, si.key)
     ]);
     if (plan.error) throw plan.error;
-    if (request !== planRequest || line !== local.line || si.key !== getReportPeriod().key) return;
+    if (!stateIsCurrent() || line !== local.line || sessionId !== local.sessionId || si.key !== getReportPeriod().key) return;
     const planKg = Number(plan.data?.[0]?.plan_kg) || 0;
     Object.assign(local, { planKg, planKey: si.key, planLine: line });
     saveLocal();
@@ -1662,7 +1852,7 @@ async function readLineProduction(line, key) {
     const { data, error } = await client.from('shift_reports').select('total_good_kg')
       .eq('line_number', line).eq('shift_key', key)
       .in('event_type', ['PRODUCTION', 'PARTY_CLOSE', 'SHIFT_CLOSE'])
-      .order('id').range(offset, offset + pageSize - 1);
+      .order('id').range(offset, offset + pageSize - 1).abortSignal(AbortSignal.timeout(8000));
     if (error) throw error;
     const rows = data || [];
     kg += rows.reduce((sum, row) => sum + (Number(row.total_good_kg) || 0), 0);
