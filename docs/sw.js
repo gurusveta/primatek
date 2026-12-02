@@ -1,8 +1,9 @@
 const scope = new URL(self.registration.scope);
 const cachePrefix = 'primatek-operator-' + scope.pathname + ':';
-const cacheName = cachePrefix + '2';
+const cacheName = cachePrefix + '3';
 const app = new URL('index.html', scope).href;
 const dustScript = new URL('dust.js', scope).href;
+const periodScript = new URL('shift-period.js', scope).href;
 const dependencies = [
   'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2',
   'https://cdn.tailwindcss.com/'
@@ -11,7 +12,7 @@ const dependencies = [
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(cacheName);
-    await cache.addAll([app, dustScript]);
+    await cache.addAll([app, dustScript, periodScript]);
     await Promise.all(dependencies.map(async url => {
       const response = await fetch(url, { mode: 'no-cors' });
       if (response.type !== 'opaque' && !response.ok) throw new Error('Dependency unavailable: ' + url);
@@ -37,7 +38,7 @@ self.addEventListener('fetch', event => {
   const url = new URL(request.url);
   const isOperatorPage = request.mode === 'navigate' && url.origin === scope.origin &&
     [scope.pathname, new URL(app).pathname].includes(url.pathname);
-  const isDependency = dependencies.includes(url.href);
+  const isDependency = url.href === periodScript || dependencies.includes(url.href);
   const isLocalAsset = url.href === dustScript || url.origin === scope.origin && ['image', 'manifest'].includes(request.destination);
   const isMascot = request.destination === 'image' && url.origin === 'https://raw.githubusercontent.com' &&
     url.pathname.startsWith('/gurusveta/primatek/main/assets/');
@@ -50,20 +51,26 @@ self.addEventListener('fetch', event => {
       const cached = await cache.match(url.href);
       if (cached) return cached;
     }
+    const fallback = isOperatorPage ? await cache.match(key) : undefined;
+    const controller = fallback ? new AbortController() : null;
+    const timeout = controller ? setTimeout(() => controller.abort(), 1200) : null;
     try {
-      const response = await fetch(request);
+      const response = await fetch(request, controller ? { signal: controller.signal } : undefined);
+      if (fallback && (response.status >= 500 || response.status === 429)) return fallback;
       if ((response.ok || response.type === 'opaque') && !response.redirected) {
         await cache.put(key, response.clone()).catch(error => console.error(error));
       }
-      return response;
+      return controller?.signal.aborted ? fallback : response;
     } catch {
-      const cached = await cache.match(key);
+      const cached = fallback || await cache.match(key);
       if (cached) return cached;
       if (request.destination === 'image') {
         // An uncached decorative image must also have a valid offline response.
         return fetch('data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7');
       }
       return Response.error();
+    } finally {
+      if (timeout !== null) clearTimeout(timeout);
     }
   })());
 });
