@@ -44,7 +44,10 @@ before(async () => {
   await db.exec(readFileSync('supabase/migrations/20261127162603_persist_operator_shift_operations.sql', 'utf8'));
   await db.exec("insert into shift_reports (line_number, event_type, dust_kg) values (6, 'SHIFT_CLOSE', 131.88)");
   await db.exec(readFileSync('supabase/migrations/20261129183959_operator_dust_bags.sql', 'utf8'));
-  const historical = await db.query('select dust_kg, dust_bags_kg from shift_reports');
+  await db.exec(readFileSync('supabase/migrations/20261202170125_operator_handover_summary.sql', 'utf8'));
+  const historical = await db.query('select dust_kg, dust_bags_kg, earning_rate, handover_summary from shift_reports');
+  assert.equal(historical.rows[0].earning_rate, null);
+  assert.equal(historical.rows[0].handover_summary, null);
   assert.equal(Number(historical.rows[0].dust_kg), 131.88);
   assert.equal(historical.rows[0].dust_bags_kg, null);
   await db.exec('delete from shift_reports');
@@ -133,4 +136,29 @@ test('dust retries and stale edits preserve one corrected bag and a single shift
   assert.equal(rows.length, 1);
   assert.equal(Number(rows[0].dust_kg), 0);
   assert.equal(Number(rows[0].dust_bags_kg), 130.6);
+});
+
+test('handover snapshot is saved atomically with the operation and survives a retry', async () => {
+  const operation = randomUUID();
+  const summary = {comp1_kg:40, comp2_kg:60, finished_kg:80, personal_kg:180,
+    rate_rub_per_kg:0.5, payment_rub:90, dust_kg:0};
+  const report = {...baseReport, batch_id:null, event_type:'SHIFT_CLOSE',
+    operator_session_id:randomUUID(), total_good_kg:0, earning_rate:0.5, handover_summary:summary};
+  await record(operation, report, null, null);
+  await record(operation, {...report, handover_summary:{...summary, payment_rub:1}}, null, null);
+  const {rows} = await db.query('select earning_rate, handover_summary, total_good_kg from shift_reports where operation_id = $1', [operation]);
+  assert.deepEqual(rows.map(row => [Number(row.earning_rate), row.handover_summary, Number(row.total_good_kg)]),
+    [[0.5, summary, 0]]);
+});
+
+test('existing unique operation index protects direct acceptance and permits reading its receipt', async () => {
+  const operation = randomUUID();
+  const insert = () => db.query(
+    `insert into shift_reports (operation_id, operator_session_id, line_number, shift_key, event_type, line_status)
+     values ($1,$1,6,'2026-12-01|НОЧЬ','STATUS_CHANGE','РЕМОНТ') returning id`, [operation]);
+  const { rows: [accepted] } = await insert();
+  await assert.rejects(insert(), { code: '23505' });
+  assert.deepEqual((await db.query(
+    'select id from shift_reports where operation_id = $1 and operator_session_id = $1 and line_number = 6',
+    [operation])).rows, [accepted]);
 });

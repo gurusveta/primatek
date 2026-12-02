@@ -127,7 +127,10 @@ function renderDust() {
   document.getElementById('badgeDust').innerText = total;
   document.getElementById('dustTotal').textContent = total;
   const summary = document.getElementById('summaryDustTotal');
-  if (summary && local.shiftAccepted) summary.textContent = total;
+  const submittedDust = local.pendingProduction?.report.handover_summary?.dust_kg;
+  if (summary && local.shiftAccepted) {
+    summary.textContent = submittedDust == null ? total : formatDust(submittedDust * 1000);
+  }
   document.getElementById('dustCount').textContent = rows.length;
   document.getElementById('dustPending').classList.toggle('hidden', !rows.some(row => row.pending));
   const rowsKey = JSON.stringify([getPrimatekLanguage(), rows.map(({ bag }) => [bag.id, bag.mutation_id])]);

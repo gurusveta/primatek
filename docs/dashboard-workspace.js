@@ -26,10 +26,7 @@ const controlsForLines = () => '<option value="">Все линии</option>' + H
 
 function periodKeyForEvent(row) {
   if (row.shift_key) return row.shift_key;
-  const instant = new Date(row.created_at);
-  const hour = Number(instant.toLocaleTimeString('en-GB',{timeZone:'Europe/Moscow',hour:'2-digit',hourCycle:'h23'}));
-  if (hour < 8) instant.setUTCDate(instant.getUTCDate()-1);
-  return instant.toLocaleDateString('sv-SE',{timeZone:'Europe/Moscow'}) + '|' + (hour >= 8 && hour < 20 ? 'ДЕНЬ' : 'НОЧЬ');
+  return getShiftInfo(new Date(row.created_at)).key;
 }
 
 function reportingRange(from, to) {
@@ -179,7 +176,7 @@ async function searchHistory() {
   historyExport = [];
   try {
     const range = reportingRange(document.getElementById('historyFrom').value,document.getElementById('historyTo').value);
-    const line = document.getElementById('historyLine').value;
+    const line = Number(document.getElementById('historyLine').value);
     const party = document.getElementById('historyParty').value.trim().toLowerCase();
     const operator = document.getElementById('historyOperator').value.trim().toLowerCase();
     const box = Number(document.getElementById('historyBox').value);
@@ -198,8 +195,16 @@ async function searchHistory() {
     const grouped = groupDashboardRows(matches,periodKeyForEvent);
     historyExport = matches.map(row=>({
       Время: dateText(row.created_at), Линия: Number(row.line_number), Оператор: row.operator_name || '',
-      Партия: row.batch_number || '', Событие: row.event_type, Статус: row.line_status || '',
+      Партия: row.batch_number || '', 'Код продукта': row.product_code || '', Событие: row.event_type, Статус: row.line_status || '',
       'Готовая краска (кг)': productionEvents.includes(row.event_type) ? shiftTotals([row]).paint : '',
+      'Компонент №1 (кг)': row.package_type === 'mix' ? row.delta_comp1_kg ?? '' : '',
+      'Компонент №2 (кг)': row.package_type === 'mix' ? row.delta_comp2_kg ?? '' : '',
+      'Готовая краска за смену (кг)': row.handover_summary?.finished_kg ?? '',
+      'Компонент №1 за смену (кг)': row.handover_summary?.comp1_kg ?? '',
+      'Компонент №2 за смену (кг)': row.handover_summary?.comp2_kg ?? '',
+      'Личная выработка за смену (кг)': row.handover_summary?.personal_kg ?? '',
+      'Тариф (руб./кг)': row.handover_summary?.rate_rub_per_kg ?? '',
+      'Выплата (руб.)': row.handover_summary?.payment_rub ?? '',
       'Полукомпоненты (кг)': row.chips_kg || 0, 'Пыль (кг)': row.dust_kg || 0,
       'Пыль по мешкам при сдаче смены (кг)': row.dust_bags_kg ?? '',
       Диапазоны: (indexed.get(row.id)||[]).map(item=>item.stage+' №'+item.start+'–'+item.end).join('; ')
@@ -211,10 +216,12 @@ async function searchHistory() {
       '<p class="board-muted">За период отчётов начальников нет.</p>') +
       '<h3>События линий</h3>' + (matches.length ? '<div class="board-actions"><button onclick="exportHistory()">Скачать в Excel</button></div>' : '') + (matches.length ? [...grouped].map(([key,events]) =>
         '<details class="history-group" '+(box?'open':'')+'><summary>'+escapeHtml(key.replace('|',' · '))+' · '+events.length+'</summary>'+
-        '<div class="scroll-table"><table><thead><tr><th>Время</th><th>Линия</th><th>Оператор</th><th>Партия</th><th>Событие</th><th>Выпуск</th><th>Диапазоны</th></tr></thead><tbody>'+
+        '<div class="scroll-table"><table><thead><tr><th>Время</th><th>Линия</th><th>Оператор</th><th>Партия</th><th>Событие</th><th>Готовая краска</th><th>Компонент №1</th><th>Компонент №2</th><th>Диапазоны</th></tr></thead><tbody>'+
         events.map(row => '<tr><td>'+clockText(row.created_at)+'</td><td>'+Number(row.line_number)+'</td><td>'+escapeHtml(row.operator_name || '—')+
           '</td><td>'+escapeHtml(row.batch_number || '—')+'</td><td>'+escapeHtml([labels[row.event_type] || row.event_type,row.line_status,row.repair_reason].filter(Boolean).join(' · '))+
-          '</td><td>'+(productionEvents.includes(row.event_type)?kgText(row.total_good_kg):'—')+'</td><td>'+
+          '</td><td>'+(productionEvents.includes(row.event_type) ? kgText(shiftTotals([row]).paint) : '—') + handoverDetails(row.handover_summary, row.batch_number, row.product_code) +
+          '</td><td>'+(row.package_type === 'mix' && row.delta_comp1_kg != null ? kgText(row.delta_comp1_kg) : '—')+
+          '</td><td>'+(row.package_type === 'mix' && row.delta_comp2_kg != null ? kgText(row.delta_comp2_kg) : '—')+'</td><td>'+
           (indexed.get(row.id)||[]).map(item=>escapeHtml(item.stage+' №'+item.start+'–'+item.end)).join('<br>')+'</td></tr>').join('')+
         '</tbody></table></div></details>').join('') : '<p>Совпадений нет.</p>');
     output.querySelectorAll('[data-shift]').forEach(button => button.onclick = () => openSupervisorReport(button.dataset.shift));
@@ -276,14 +283,44 @@ async function openSupervisorAcceptance() {
   if (comment) note.textContent = previous.data.supervisor + ' передал: ' + comment;
 }
 
+function handoverDetails(summary, batchNumber, productCode) {
+  if (!summary) return '';
+  const rubles = value => Number(value).toLocaleString('ru-RU', {
+    minimumFractionDigits: 2, maximumFractionDigits: 2
+  });
+  const fields = [
+    ['Партия', batchNumber || 'нет открытой', escapeHtml],
+    ['Код продукта', productCode || '—', escapeHtml],
+    ['Компонент №1', summary.comp1_kg, kgText],
+    ['Компонент №2', summary.comp2_kg, kgText],
+    ['Готовая краска', summary.finished_kg, kgText],
+    ['Личная выработка', summary.personal_kg, kgText],
+    ['Тариф', summary.rate_rub_per_kg, value => rubles(value) + ' ₽/кг'],
+    ['Стимулирующая выплата', summary.payment_rub, value => rubles(value) + ' ₽'],
+    ['Пыль за смену', summary.dust_kg, kgText]
+  ];
+  return '<details><summary>Итог оператора</summary>' + fields
+    .filter(([, value]) => value != null)
+    .map(([label, value, format]) => '<div>' + label + ' · ' + format(value) + '</div>').join('') + '</details>';
+}
+
 function shiftTotals(rows, bags = []) {
   return rows.reduce((total,row) => {
-    const components = Number(row.chips_kg)||0;
-    total.paint += Math.max(0,(Number(row.total_good_kg)||0)-components);
+    const comp1 = Number(row.delta_comp1_kg) || 0;
+    const comp2 = Number(row.delta_comp2_kg) || 0;
+    const components = Number(row.chips_kg ?? (comp1 + comp2));
+    if (row.package_type !== 'chip') {
+      const explicitPaint = row.package_type === 'mix' ? row.delta_finished_kg : row.delta_boxes_kg;
+      total.paint += explicitPaint != null
+        ? Math.max(0, Number(explicitPaint) - (Number(row.defect_kg) || 0))
+        : Math.max(0, (Number(row.total_good_kg) || 0) - components);
+    }
+    total.comp1 += comp1;
+    total.comp2 += comp2;
     total.parts += components;
     total.dust += Number(row.dust_kg)||0;
     return total;
-  },{paint:0,parts:0,dust:bags.reduce((sum, row) => sum + Number(row.dust_kg), 0)});
+  },{paint:0,parts:0,comp1:0,comp2:0,dust:bags.reduce((sum, row) => sum + Number(row.dust_kg), 0)});
 }
 
 function summarizeShift(rows, plans, bags) {
@@ -300,21 +337,25 @@ function summarizeShift(rows, plans, bags) {
     return {line, status:pending?'Ожидается сдача':closed.length?'Сдано':'Смена не принята', confirmed:Boolean(closed.length),
       ...shiftTotals(confirmed, bags.filter(row => Number(row.line_number) === line &&
         closedSessions.has(row.operator_session_id))),plan:Number(plans.find(row => Number(row.line_number)===line)?.plan_kg)||0,
+      handovers:closed.filter(row => row.handover_summary).map(row => ({
+        operator:row.operator_name, batchNumber:row.batch_number, productCode:row.product_code, summary:row.handover_summary
+      })),
       operators:[...new Set(confirmed.map(row=>row.operator_name).filter(Boolean))],
       parties:[...new Set(confirmed.map(row=>row.batch_number).filter(Boolean))]};
   });
 }
 
-const reportColumns = [['paint','Готовая краска'],['parts','Полукомпоненты'],['dust','Пыль']];
+const reportColumns = [['paint','Готовая краска'],['parts','Полукомпоненты'],['comp1','Компонент №1'],['comp2','Компонент №2'],['dust','Пыль']];
 function shiftReportTable(lines) {
   return '<div class="scroll-table report-table"><table><thead><tr><th>Линия</th><th>Отчёт</th>'+
     reportColumns.map(([,label])=>'<th>'+label+'</th>').join('')+
     '<th>План</th></tr></thead><tbody>'+lines.map(row =>
       '<tr><td>№'+row.line+'</td><td>'+escapeHtml(row.status)+
       ((row.operators.length || row.parties.length) ? '<details><summary>Операторы и партии</summary>'+escapeHtml([...row.operators,...row.parties].join(' · '))+'</details>':'')+
-      '</td>'+reportColumns.map(([key])=>'<td>'+(row.confirmed || row.correction ? kgText(row[key]):'—')+'</td>').join('')+
+      (row.handovers || []).map(({operator, summary, batchNumber, productCode}) => '<div>' + escapeHtml(operator) + handoverDetails(summary, batchNumber, productCode) + '</div>').join('')+
+      '</td>'+reportColumns.map(([key])=>'<td>'+((row.confirmed || row.correction) && row[key] != null ? kgText(row[key]) : '—')+'</td>').join('')+
       '<td>'+(row.plan ? kgText(row.plan)+' · '+ (row.confirmed || row.correction ? Math.round(row.paint/row.plan*100)+'%':'—'):'—')+'</td></tr>').join('')+
-    '<tr><th colspan="2">Итого</th>'+reportColumns.map(([key])=>'<th>'+kgText(lines.reduce((sum,row)=>sum+row[key],0))+'</th>').join('')+'<th></th></tr></tbody></table></div>';
+    '<tr><th colspan="2">Итого</th>'+reportColumns.map(([key])=>'<th>'+kgText(lines.reduce((sum,row)=>sum+(row[key] || 0),0))+'</th>').join('')+'<th></th></tr></tbody></table></div>';
 }
 
 let supervisorReportRequest = 0;
@@ -338,7 +379,7 @@ async function openSupervisorReport(key = currentKey(), edit = false, version = 
     const source = summarizeShift(records.filter(row => periodKeyForEvent(row) === key), plans.data, bags.filter(row => row.shift_key === key));
     const snapshot = saved && !edit ? saved.lines : source.map(line => {
       const prior = saved?.lines.find(item => item.line === line.line);
-      return prior?.correction ? {...line,...Object.fromEntries(reportColumns.map(([field])=>[field,prior[field]])),correction:prior.correction} : line;
+      return prior?.correction ? {...line,...Object.fromEntries(reportColumns.map(([field])=>[field,prior[field] ?? line[field]])),correction:prior.correction} : line;
     });
     const caption = record ? record.supervisor + ' · принято в ' + clockText(record.accepted_at) : 'Начальник ещё не принял смену';
     const state = saved && !edit ? (saved.preliminary?'Предварительный':'Подтверждён') + ' · версия '+(version === null ? revisions.length : version+1) : 'Предварительный · черновик';

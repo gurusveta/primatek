@@ -93,6 +93,8 @@
     <select id="workLineSelect" class="bg-[#1a2744] rounded-lg px-2 py-1 text-white" onchange="selectLine(Number(this.value))"></select>
   </label>
 
+  <div id="connectionStatus" role="status" aria-live="polite" class="text-xs text-[#8fa0c2]">Проверяем подключение…</div>
+
   <!-- ПРИЁМКА -->
   <div id="handoverSection" class="bg-[#131c31] border border-[#233152] rounded-2xl p-4 shadow-lg space-y-3">
     <h2 class="text-xs font-extrabold text-[#38bdf8] uppercase tracking-wider">Приём смены и выбор линии</h2>
@@ -173,7 +175,7 @@
         <div class="text-xl font-black text-[#34d399]" id="statMoney">0 ₽</div>
       </div>
     </div>
-    <div class="text-[11px] text-[#8fa0c2] text-center mt-2" id="premiumLeftText">Расчёт: произведённые килограммы × 0,5 ₽</div>
+    <div class="text-[11px] text-[#8fa0c2] text-center mt-2" id="premiumLeftText"></div>
   </div>
 
   <!-- ПРОГРЕСС ПЛАНА ЛИНИИ -->
@@ -428,15 +430,36 @@
 </div>
 
 <script src="./dust.js"></script>
+<script src="./shift-period.js"></script>
 <script>
 const SUPABASE_URL = "https://oqhrzruxubqthqyxmdcg.supabase.co";
 const SUPABASE_KEY = "sb_publishable_m5YmzYjW1BpotrbaRpCdgA__kYvilf3";
 const PRIMATEK_LINES = [1, 2, 4, 5, 6, 7, 14, 15];
-const EARNING_RATE = 0.5;
+const LEGACY_EARNING_RATE = 0.5;
+function shiftEarningRate() {
+  return local.earningRate ?? LEGACY_EARNING_RATE;
+}
 const UNIT_WEIGHT = 20;
 const COMP_NAMES = { comp1: '1 п/ф', comp2: '2 п/ф', finished: 'Готовая краска' };
 
-const client = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const client = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+  global: { fetch: boundedFetch }
+});
+
+async function boundedFetch(input, init = {}) {
+  const controller = new AbortController();
+  const upstream = init.signal || input.signal;
+  const abort = () => controller.abort(upstream.reason);
+  if (upstream?.aborted) abort();
+  else upstream?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    upstream?.removeEventListener('abort', abort);
+  }
+}
 
 const PRIMATEK_PIN_SESSION_KEY = 'primatek_pin_verified_v1';
 function initPinGate() {
@@ -515,7 +538,19 @@ let local = readLineState(selectedLine) || {
 };
 local.line = selectedLine;
 localStorage.setItem('primatek_selected_line_v1', String(selectedLine));
-function saveLocal() { localStorage.setItem(lineStatePrefix + selectedLine, JSON.stringify(local)); }
+const stateStorageKey = lineStatePrefix + selectedLine;
+let storedState = localStorage.getItem(stateStorageKey);
+function stateIsCurrent() {
+  return localStorage.getItem(stateStorageKey) === storedState;
+}
+
+function saveLocal() {
+  if (!stateIsCurrent()) return false;
+  const value = JSON.stringify(local);
+  localStorage.setItem(stateStorageKey, value);
+  storedState = value;
+  return true;
+}
 
 // Preserve the old key for rollback and copy its contents only into the corresponding line.
 saveLocal();
@@ -547,58 +582,126 @@ function getReportPeriod() {
 }
 
 // ===== Окно смены =====
-function getShiftInfo(now = new Date()) {
-  const h = now.getHours();
-  let start = new Date(now), end = new Date(now), name = 'ДЕНЬ';
-  if (h >= 8 && h < 20) { start.setHours(8,0,0,0); end.setHours(20,0,0,0); }
-  else if (h >= 20) { name='НОЧЬ'; start.setHours(20,0,0,0); end.setDate(end.getDate()+1); end.setHours(8,0,0,0); }
-  else { name='НОЧЬ'; start.setDate(start.getDate()-1); start.setHours(20,0,0,0); end.setHours(8,0,0,0); }
-  const d = `${start.getFullYear()}-${String(start.getMonth()+1).padStart(2,'0')}-${String(start.getDate()).padStart(2,'0')}`;
-  return { start, end, name, planDate: d, key: `${d}|${name}` };
+function handoverPeriods(now = new Date()) {
+  const current = getShiftInfo(now);
+  const next = getShiftInfo(current.end);
+  const suggested = current.end - now <= 30 * 60 * 1000 ? next : current;
+  return { current, next, suggested };
+}
+
+function handoverOption({ name, planDate, key }) {
+  const option = new Option(name, key);
+  option.append(' · ' + planDate + ' (МСК)');
+  return option;
 }
 
 function renderHandoverPeriods() {
-  const current = getShiftInfo();
-  const next = getShiftInfo(current.end);
+  const { current, next, suggested } = handoverPeriods();
   const select = document.getElementById('handoverShift');
-  select.replaceChildren(...[current, next].map(period => {
-    const option = document.createElement('option');
-    option.value = period.key;
-    option.textContent = period.name;
-    option.append(' · ' + period.planDate);
-    return option;
-  }));
+  select.replaceChildren(...[current, next].map(handoverOption));
+  select.value = suggested.key;
+}
+
+function refreshHandoverDefault() {
+  if (local.shiftAccepted || local.pendingHandover || busy) return;
+  const { current, next, suggested } = handoverPeriods();
+  const select = document.getElementById('handoverShift');
+  const selected = select.value;
+  const explicit = select.dataset.explicit === 'true';
+  if (select.options[0]?.value !== current.key || select.options[1]?.value !== next.key) {
+    renderHandoverPeriods();
+  }
+  if (explicit && (selected === current.key || selected === next.key)) {
+    select.value = selected;
+  } else {
+    delete select.dataset.explicit;
+    select.value = suggested.key;
+  }
+}
+
+function readHandoverPeriod(key) {
+  const { current, next, suggested } = handoverPeriods();
+  const explicit = document.getElementById('handoverShift').dataset.explicit === 'true';
+  const period = explicit || key === suggested.key
+    ? [current, next].find(item => item.key === key) : null;
+  if (!period) {
+    delete document.getElementById('handoverShift').dataset.explicit;
+    renderHandoverPeriods();
+    showNotice('Период смены изменился. Проверьте дату и тип смены, затем подтвердите приёмку.', 'warning');
+  }
+  return period;
+}
+
+function recordOperatorRoute(reason) {
+  try {
+    const key = 'primatek_operator_navigation_v1';
+    const history = JSON.parse(localStorage.getItem(key) || '[]');
+    history.push({ reason, line: local.line, at: new Date().toISOString(), version: 'shift-stability-1' });
+    localStorage.setItem(key, JSON.stringify(history.slice(-30)));
+  } catch {
+    // Diagnostic storage must not interrupt operator work.
+  }
+}
+
+function reconcileTabState() {
+  if (stateIsCurrent()) return false;
+  recordOperatorRoute('shared_state_changed');
+  location.reload();
+  return true;
+}
+
+function updateConnectionStatus() {
+  const label = !navigator.onLine ? 'Нет сети. Локальные данные доступны.'
+    : local.pendingHandover ? 'Приёмка ожидает подтверждения сервера.'
+    : refreshingWork || busy ? 'Синхронизация с сервером…'
+    : batchVerified ? 'Связь с сервером подтверждена.'
+    : 'Связь с сервером не подтверждена. Ожидаем повторной проверки.';
+  document.getElementById('connectionStatus').textContent = label;
+}
+
+function serverReady() {
+  return !reconcileTabState() && navigator.onLine && batchVerified && !refreshingWork && !busy;
 }
 
 async function refreshWorkSession() {
-  if (busy || refreshingWork || !navigator.onLine) return;
+  if (busy || refreshingWork || !navigator.onLine || reconcileTabState()) return;
+  if (local.pendingHandover) return acceptHandover();
   refreshingWork = true;
+  updateConnectionStatus();
   try {
     if (local.pendingProduction) {
       await resolvePendingProduction();
       if (!local.shiftAccepted) return;
     }
-    if (await refreshBatch() && local.shiftAccepted) {
+    const verified = await refreshBatch();
+    if (verified && local.shiftAccepted) {
+      void loadPlanFromCloud();
       await restoreMySession();
-      await loadPlanFromCloud();
-    } else if (local.shiftAccepted) {
-      batchVerified = false;
+      restorePaceMeasurement();
     }
-  } finally { refreshingWork = false; }
+  } finally {
+    refreshingWork = false;
+    updateConnectionStatus();
+    checkHandoverReady();
+  }
 }
 
-window.onload = async () => {
+document.addEventListener('DOMContentLoaded', () => {
   renderLines();
   updateShiftBadge();
-  const today = new Date().toISOString().slice(0,10);
+  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Moscow' });
   document.getElementById('customDateFrom').value = today;
   document.getElementById('customDateTo').value = today;
 
   if (!local.shiftAccepted) {
+    recordOperatorRoute(local.pendingHandover ? 'acceptance_pending' : 'no_active_shift_on_line');
     local.operator = '';
     renderHandoverPeriods();
+    document.getElementById('handoverShift').addEventListener('change', event => {
+      event.target.dataset.explicit = 'true';
+    });
     document.getElementById('operatorName').addEventListener('input', checkHandoverReady);
-    await refreshBatch();
+    updateHandoverControls();
   } else {
     batch = local.cachedBatch || null;
     importLegacyDust();
@@ -606,19 +709,37 @@ window.onload = async () => {
     myDeltaKg = Number(local.confirmedKg) || 0;
     document.getElementById('operatorName').value = local.operator;
     enterWorkMode();
-    await refreshWorkSession();
     restorePaceMeasurement();
   }
   startDustSync();
-  window.addEventListener('online', refreshWorkSession);
-  window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) refreshWorkSession();
+  const resume = () => {
+    if (reconcileTabState()) return;
+    refreshHandoverDefault();
+    updateConnectionStatus();
+    updateHandoverControls();
+    if (local.shiftAccepted || !batchVerified || local.pendingHandover) void refreshWorkSession();
+  };
+  window.addEventListener('online', resume);
+  window.addEventListener('offline', () => {
+    batchVerified = false;
+    updateConnectionStatus();
+    updateHandoverControls();
   });
-  setInterval(updateShiftBadge, 60000);
+  window.addEventListener('storage', event => {
+    if (event.key === stateStorageKey || event.key === null) reconcileTabState();
+  });
+  window.addEventListener('pageshow', event => { if (event.persisted) resume(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) resume(); });
+  setInterval(() => {
+    updateShiftBadge();
+    refreshHandoverDefault();
+    if (!batchVerified || local.pendingHandover) void refreshWorkSession();
+  }, 30000);
+  setInterval(() => { if (local.shiftAccepted) void loadPlanFromCloud(); }, 60000);
   startOperatorRealtime();
-  setInterval(() => { if (local.shiftAccepted) loadPlanFromCloud(); }, 60000);
-};
+  updateConnectionStatus();
+  void refreshWorkSession();
+});
 
 
 function getMascotAsset(message, kind) {
@@ -730,7 +851,7 @@ async function refreshBatch() {
   batchVerified = false;
   try {
     const { data, error } = await client.from('batches')
-      .select('*').eq('line_number', line).eq('status', 'open').limit(1);
+      .select('*').eq('line_number', line).eq('status', 'open').limit(1).abortSignal(AbortSignal.timeout(8000));
     if (line !== local.line) return false;
     if (error) throw error;
     batch = data?.[0] || null;
@@ -752,6 +873,7 @@ async function refreshBatch() {
     }
     batchVerified = true;
     renderFoundBatch();
+    checkHandoverReady();
     updateBatchUI();
     return true;
   } catch (error) {
@@ -822,7 +944,8 @@ function personalStartBase(key, snapshot) {
 }
 
 function selectHandoverStatus(status, btn) {
-  local.handoverStatus = status; saveLocal();
+  if (busy || local.pendingHandover) return;
+  local.handoverStatus = status;
   document.querySelectorAll('.hand-btn').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
   document.getElementById('handoverRepairWrap').classList.toggle('hidden', status !== 'РЕМОНТ');
@@ -831,88 +954,148 @@ function selectHandoverStatus(status, btn) {
 
 function checkHandoverReady() {
   const name = document.getElementById('operatorName').value.trim();
-  let ok = name && local.handoverStatus;
+  if (local.pendingHandover) {
+    document.getElementById('btnAcceptHandover').disabled = busy || !navigator.onLine;
+    return;
+  }
+  let ok = !busy && !refreshingWork && navigator.onLine && batchVerified && name && local.handoverStatus;
   if (local.handoverStatus === 'РЕМОНТ' && !document.getElementById('handoverRepairReason').value) ok = false;
   document.getElementById('btnAcceptHandover').disabled = !ok;
 }
 
 async function acceptHandover() {
-  if (busy || local.shiftAccepted) return;
+  if (busy || refreshingWork || local.shiftAccepted || !navigator.onLine) return;
+  if (!stateIsCurrent()) { reconcileTabState(); return; }
+  // Serialize acceptance in tabs of the same installed app or browser profile.
+  if (navigator.locks) {
+    return navigator.locks.request('primatek-handover', { ifAvailable: true }, lock => {
+      if (lock) return runHandover();
+    });
+  }
+  return runHandover();
+}
+
+async function readHandoverReceipt(report) {
+  const { data, error } = await client.from('shift_reports').select('id')
+    .eq('operation_id', report.operation_id)
+    .eq('operator_session_id', report.operator_session_id)
+    .eq('line_number', report.line_number).maybeSingle().abortSignal(AbortSignal.timeout(8000));
+  if (error) throw error;
+  return data;
+}
+
+async function runHandover() {
+  if (busy || local.shiftAccepted || !stateIsCurrent()) { reconcileTabState(); return; }
   if ([...new Set([...PRIMATEK_LINES, 8, 13])].some(line => line !== local.line &&
       !(dualLines.includes(line) && dualLines.includes(local.line)) &&
-      (readLineState(line)?.shiftAccepted || readLineState(line)?.pendingProduction))) {
+      (readLineState(line)?.shiftAccepted || readLineState(line)?.pendingProduction || readLineState(line)?.pendingHandover))) {
     showNotice('Сначала завершите принятую смену на другой линии.');
     return;
   }
   busy = true;
   const btn = document.getElementById('btnAcceptHandover');
-  btn.innerText = 'Отправка...'; btn.disabled = true;
+  btn.innerText = 'Проверяем приёмку…';
+  btn.disabled = true;
   try {
-    const enteredStarts = readHandoverProductionStarts();
-    if (enteredStarts === false) { btn.innerText = 'ПРИНЯТЬ СМЕНУ'; checkHandoverReady(); return; }
-    if (!await refreshBatch()) throw new Error('Ошибка чтения партии');
-    if (batch && (!enteredStarts || String(enteredStarts.batchId) !== String(batch.id))) {
-      showNotice('На линии изменилась открытая партия. Проверьте начальные номера и примите смену ещё раз.', 'warning');
-      btn.innerText = 'ПРИНЯТЬ СМЕНУ'; checkHandoverReady(); return;
+    let attempt = local.pendingHandover;
+    const recovering = Boolean(attempt);
+    let accepted;
+    if (attempt) {
+      accepted = await readHandoverReceipt(attempt.report);
+    } else {
+      const selectedKey = document.getElementById('handoverShift').value;
+      if (!readHandoverPeriod(selectedKey)) return;
+      const operator = document.getElementById('operatorName').value.trim().toUpperCase();
+      const status = local.handoverStatus;
+      const reason = status === 'РЕМОНТ' ? document.getElementById('handoverRepairReason').value : null;
+      if (!operator || !status || (status === 'РЕМОНТ' && !reason)) return;
+      const enteredStarts = readHandoverProductionStarts();
+      if (enteredStarts === false || !batchVerified) return;
+      if (!await refreshBatch()) throw new Error('Ошибка чтения партии');
+      if (batch && (!enteredStarts || String(enteredStarts.batchId) !== String(batch.id))) {
+        showNotice('На линии изменилась открытая партия. Проверьте начальные номера и примите смену ещё раз.', 'warning');
+        return;
+      }
+      if (batch && enteredStarts && String(enteredStarts.batchId) === String(batch.id)) {
+        for (const key of Object.keys(enteredStarts).filter(k => k !== 'batchId')) {
+          const last = Number(batch[key === 'unit' ? 'last_unit' : 'last_' + key] || 0);
+          if (enteredStarts[key] <= last) throw new Error('Пока вы принимали смену, счётчик партии изменился. Проверьте начальные номера и примите смену ещё раз.');
+        }
+      }
+      const period = readHandoverPeriod(selectedKey);
+      if (!period || document.getElementById('handoverShift').value !== selectedKey) return;
+      const id = crypto.randomUUID();
+      attempt = {
+        report: {
+          operation_id: id, operator_session_id: id,
+          line_number: local.line, operator_name: operator, event_type: 'STATUS_CHANGE',
+          line_status: status, repair_reason: reason,
+          batch_id: batch?.id ?? null, batch_number: batch?.batch_number ?? null,
+          ral_color: batch?.ral_color ?? null, package_type: batch?.package_type ?? null,
+          shift_key: period.key
+        },
+        starts: batch ? enteredStarts : null, batch, start: period.start.toISOString(),
+        earningRate: [2, 4].includes(Number(local.line)) ? 1.5 : LEGACY_EARNING_RATE
+      };
+      local.pendingHandover = attempt;
+      if (!saveLocal()) { reconcileTabState(); return; }
     }
-    if (batch && enteredStarts && String(enteredStarts.batchId) === String(batch.id)) {
-      for (const key of Object.keys(enteredStarts).filter(k => k !== 'batchId')) {
-        const last = Number(batch[key === 'unit' ? 'last_unit' : 'last_' + key] || 0);
-        if (enteredStarts[key] <= last) throw new Error('Пока вы принимали смену, счётчик партии изменился. Проверьте начальные номера и примите смену ещё раз.');
+
+    if (!accepted) {
+      const result = await client.from('shift_reports').insert([attempt.report]).select('id').single().abortSignal(AbortSignal.timeout(8000));
+      if (result.error?.code === '23505') {
+        // A concurrent retry may have committed between the lookup and insert.
+        accepted = await readHandoverReceipt(attempt.report);
+        if (!accepted) throw result.error;
+      } else {
+        if (result.error) throw result.error;
+        accepted = result.data;
       }
     }
-    const selectedKey = document.getElementById('handoverShift').value;
-    const current = getShiftInfo();
-    const si = [current, getShiftInfo(current.end)].find(period => period.key === selectedKey);
-    if (!si) {
-      renderHandoverPeriods();
-      throw new Error('Выбранный период больше недоступен');
-    }
-    local.operator = document.getElementById('operatorName').value.trim().toUpperCase();
-    local.lineStatus = local.handoverStatus;
-    local.repairReason = local.handoverStatus === 'РЕМОНТ' ? document.getElementById('handoverRepairReason').value : '';
-    local.shiftKey = si.key;
-    local.sessionId = crypto.randomUUID();
-    delete local.dustLegacySession;
-    local.shiftStartISO = si.start.toISOString();
-    local.productionStarts = batch ? (enteredStarts || null) : null;
+    if (!accepted || !stateIsCurrent()) { reconcileTabState(); return; }
 
-    // База: последние номера на момент приёмки = моя отправная точка
+    const { report } = attempt;
+    batchVerified = batchVerified && !recovering;
+    batch = attempt.batch;
     sentSnapshot = batch ? snapshotOf(batch) : null;
     if (batch) activeComp = batch.active_component || 'comp1';
-
-    if (local.lineStatus === 'РЕМОНТ') {
-      local.repairEventId = await ensureRepairEvent(local.repairReason || null);
-    } else {
-      const { error } = await client.from('shift_reports').insert([{
-        line_number: local.line, operator_name: local.operator, event_type: 'STATUS_CHANGE',
-        line_status: local.lineStatus,
-        batch_id: batch ? batch.id : null, batch_number: batch ? batch.batch_number : null,
-        ral_color: batch ? batch.ral_color : null, package_type: batch ? batch.package_type : null,
-        shift_key: si.key, operator_session_id: local.sessionId
-      }]);
-      if (error) throw error;
-      local.repairEventId = null;
-    }
-
-    local.shiftAccepted = true;
-    local.cachedBatch = batch;
-    local.unitDrafts = {};
-    local.closeDrafts = {};
-    local.adjustmentsBatchId = null;
+    delete local.dustLegacySession;
+    delete local.pendingHandover;
+    Object.assign(local, {
+      operator: report.operator_name, lineStatus: report.line_status, repairReason: report.repair_reason || '',
+      repairEventId: report.line_status === 'РЕМОНТ' ? accepted.id : null,
+      shiftKey: report.shift_key, sessionId: report.operator_session_id, shiftStartISO: attempt.start,
+      productionStarts: attempt.starts, shiftAccepted: true, cachedBatch: batch, unitDrafts: {},
+      closeDrafts: {}, adjustmentsBatchId: null, defects: [], dust: [], confirmedKg: 0,
+      confirmedOutput: {}, earningRate: attempt.earningRate ?? null
+    });
     myDeltaKg = 0;
-    local.defects = [];
-    local.dust = [];
-    local.confirmedKg = 0;
     saveLocal();
     enterWorkMode();
-    loadPlanFromCloud();
-  } catch (err) {
-    console.error('Ошибка приёма смены:', err);
-    showNotice('Не удалось принять смену. Проверьте соединение и попробуйте ещё раз.');
-    local.shiftAccepted = false; saveLocal();
-    btn.innerText = 'ПРИНЯТЬ СМЕНУ'; btn.disabled = false;
-  } finally { busy = false; }
+    void loadPlanFromCloud();
+  } catch (error) {
+    console.error('Ошибка приёма смены:', error);
+    showNotice(local.pendingHandover
+      ? 'Приёмка ожидает подтверждения. Повторите проверку, когда появится связь.'
+      : 'Не удалось принять смену. Проверьте соединение и попробуйте ещё раз.');
+  } finally {
+    busy = false;
+    updateHandoverControls();
+    updateConnectionStatus();
+    if (local.shiftAccepted && !batchVerified) void refreshWorkSession();
+  }
+}
+
+function updateHandoverControls() {
+  const pending = local.pendingHandover;
+  const select = document.getElementById('handoverShift');
+  if (pending && select.value !== pending.report.shift_key) {
+    const [date, name] = pending.report.shift_key.split('|');
+    select.replaceChildren(handoverOption({ name, planDate: date, key: pending.report.shift_key }));
+  }
+  select.disabled = Boolean(pending);
+  document.getElementById('btnAcceptHandover').innerText = pending ? 'ПРОВЕРИТЬ ПРИЁМКУ' : 'ПРИНЯТЬ СМЕНУ';
+  checkHandoverReady();
 }
 
 function snapshotOf(b) {
@@ -941,7 +1124,7 @@ async function restoreMySession() {
         .eq('shift_key', local.shiftKey);
       if (local.sessionId && !local.dustLegacySession) query = query.eq('operator_session_id', local.sessionId);
       const { data, error } = await query.order('created_at', { ascending: false })
-        .order('id', { ascending: false }).range(offset, offset + pageSize - 1);
+        .order('id', { ascending: false }).range(offset, offset + pageSize - 1).abortSignal(AbortSignal.timeout(8000));
       if (error) throw error;
       const page = data || [];
       const lastClose = page.findIndex(row => row.event_type === 'SHIFT_CLOSE');
@@ -974,9 +1157,11 @@ async function restoreMySession() {
       ['PRODUCTION', 'PARTY_CLOSE', 'SHIFT_CLOSE'].includes(report.event_type)
         ? total + (Number(report.total_good_kg) || 0) : total, 0);
     local.confirmedKg = myDeltaKg;
+    local.confirmedOutput = rows.reduce(addShiftOutput, {});
     saveLocal();
     onUnitInput();
-  } catch(e){ console.error(e); }
+    return true;
+  } catch(e){ console.error(e); return false; }
 }
 
 function updateCompactBar() {
@@ -997,6 +1182,7 @@ function highlightStatusButtons() {
 
 async function setLineStatus(status, btn) {
   if (!local.shiftAccepted || local.pendingProduction) return;
+  if (!serverReady()) { showNotice('Дождитесь подтверждения связи с сервером.', 'warning'); return; }
   local.lineStatus = status;
   saveLocal();
   highlightStatusButtons(); updateCompactBar();
@@ -1018,6 +1204,7 @@ async function setLineStatus(status, btn) {
 }
 
 async function submitRepairReason() {
+  if (!serverReady()) { showNotice('Дождитесь подтверждения связи с сервером.', 'warning'); return; }
   const reason = document.getElementById('repairReasonSelect').value;
   if (!reason) return;
   try {
@@ -1136,7 +1323,7 @@ function setNewBatchPack(type, btn) {
 }
 
 async function confirmOpenBatch() {
-  if (!navigator.onLine || !batchVerified || refreshingWork || local.pendingProduction) { showNotice('Проверьте соединение.', 'warning'); return; }
+  if (!serverReady() || local.pendingProduction) { showNotice('Проверьте соединение.', 'warning'); return; }
   if (busy) return;
   const bNum = document.getElementById('newBatchNum').value.trim();
   const productCode = document.getElementById('newProductCode').value.trim();
@@ -1250,7 +1437,7 @@ function highlightCompButtons() {
 async function setComponent(comp, btn) {
   if (busy || refreshingWork || local.pendingProduction || !batch || batch.package_type !== 'mix') return;
   // Перед переключением сохраняем введённый номер текущего компонента, если он больше серверного
-  if (batchVerified && navigator.onLine) await flushCurrentInputIfNeeded();
+  if (serverReady()) await flushCurrentInputIfNeeded();
   if (local.pendingProduction) return;
   activeComp = comp;
   (local.activeComponents ||= {})[batch.id] = comp;
@@ -1258,7 +1445,7 @@ async function setComponent(comp, btn) {
   highlightCompButtons();
   fillUnitInputs();
   onUnitInput();
-  if (batchVerified && navigator.onLine) {
+  if (serverReady()) {
     try {
       const { error } = await client.from('batches').update({ active_component: comp }).eq('id', batch.id);
       if (error) throw error;
@@ -1282,20 +1469,19 @@ function getCurrentInputValue() {
 
 let myDeltaKg = 0; // подтверждённые сервером кг за мою смену
 
-function pendingDelta(key = batch?.package_type === 'mix' ? activeComp : 'unit', forHandover = false) {
+function pendingDelta(key = batch?.package_type === 'mix' ? activeComp : 'unit') {
   const empty = { kg: 0, count: 0, from: 0, to: 0 };
   if (!batch || !sentSnapshot) return empty;
   const currentKey = batch.package_type === 'mix' ? activeComp : 'unit';
-  const entered = key === currentKey ? getCurrentInputValue() : draftNumber(key);
-  const val = forHandover ? Math.max(entered, closeDraftValue(CLOSE_NUMBER_FIELDS[key])) : entered;
+  const val = key === currentKey ? getCurrentInputValue() : draftNumber(key);
   const base = personalStartBase(key, sentSnapshot);
   if (val <= base) return empty;
   return { kg: (val - base) * UNIT_WEIGHT, count: val - base, from: base + 1, to: val };
 }
 
-function pendingKg(forHandover = false) {
+function pendingKg() {
   const keys = batch?.package_type === 'mix' ? ['comp1', 'comp2', 'finished'] : ['unit'];
-  return keys.reduce((total, key) => total + pendingDelta(key, forHandover).kg, 0);
+  return keys.reduce((total, key) => total + pendingDelta(key).kg, 0);
 }
 
 function onUnitInput(recordDraft = false) {
@@ -1328,42 +1514,21 @@ function renderMixCounters() {
   }).join('');
 }
 
-function myKgForDisplay(forHandover = false) {
+function myKgForDisplay() {
   const defectKg = local.defects.reduce((s,d)=>s+d.kg,0);
-  return myDeltaKg + Math.max(0, pendingKg(forHandover) - defectKg);
+  return myDeltaKg + Math.max(0, pendingKg() - defectKg);
 }
 
 function calculateProduction() {
   const goodKg = myKgForDisplay();
-  const incentive = goodKg * EARNING_RATE;
+  const incentive = goodKg * shiftEarningRate();
   document.getElementById('statMoney').innerText = Math.round(incentive * 100) / 100 + ' ₽';
   document.getElementById('statDonePlan').innerText = goodKg.toLocaleString('ru-RU') + ' кг';
-  document.getElementById('premiumLeftText').innerText = 'Стимулирующие выплаты: ' + goodKg.toLocaleString('ru-RU') + ' кг × 0,5 ₽';
+  document.getElementById('premiumLeftText').innerText = goodKg.toLocaleString('ru-RU') + ' ' + weightUnit() + ' × ' + formatEarning(shiftEarningRate()) + ' ₽';
 
 }
 
-// ===== Отправка дельты (PRODUCTION / PARTY_CLOSE / SHIFT_CLOSE) =====
-async function pushDelta(eventType, closeOpts = null) {
-  if (!local.shiftAccepted || refreshingWork) return false;
-  if (local.pendingProduction) {
-    if (local.pendingProduction.report.event_type !== eventType) {
-      showNotice('Данные ожидают подтверждения. Повторите предыдущую отправку.', 'warning');
-      return false;
-    }
-    return resolvePendingProduction();
-  }
-  if (!batch && eventType !== 'SHIFT_CLOSE') { showNotice('Нет открытой партии'); return false; }
-  if (!navigator.onLine || !batchVerified) {
-    showNotice('Проверьте соединение.', 'warning');
-    return false;
-  }
-  const si = getReportPeriod();
-  const defectKg = local.defects.reduce((s,d)=>s+d.kg,0);
-  if (eventType === 'SHIFT_CLOSE' && !await confirmShiftDust()) {
-    showNotice('Не удалось синхронизировать мешки. Проверьте соединение.', 'warning');
-    return false;
-  }
-
+function productionDelta(eventType, closeOpts) {
   // целевые номера: из полей ввода (или из модалки закрытия)
   let target = batch ? snapshotOf(batch) : {last_unit:0,last_comp1:0,last_comp2:0,last_finished:0};
   if (closeOpts) {
@@ -1394,6 +1559,68 @@ async function pushDelta(eventType, closeOpts = null) {
         dBox = dBox - UNIT_WEIGHT + closeOpts.lastWeight;
     }
   }
+  return { target, snap, dComp1, dComp2, dFin, dBox };
+}
+
+function addShiftOutput(totals, report) {
+  if (!['PRODUCTION', 'PARTY_CLOSE', 'SHIFT_CLOSE'].includes(report.event_type)) return totals;
+  if (report.package_type === 'mix') {
+    totals.comp1_kg = (totals.comp1_kg || 0) + (Number(report.delta_comp1_kg) || 0);
+    totals.comp2_kg = (totals.comp2_kg || 0) + (Number(report.delta_comp2_kg) || 0);
+    totals.finished_kg = (totals.finished_kg || 0) + (Number(report.delta_finished_kg) || 0);
+  } else if (report.package_type === 'box') {
+    totals.finished_kg = (totals.finished_kg || 0) + (Number(report.delta_boxes_kg) || 0);
+  }
+  return totals;
+}
+
+function weightUnit() {
+  return getPrimatekLanguage() === 'uz' ? 'kg' : 'кг';
+}
+
+function formatEarning(value) {
+  return value.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function buildShiftSummary(report) {
+  const personalKg = myDeltaKg + report.total_good_kg;
+  const rate = shiftEarningRate();
+  return {
+    ...addShiftOutput({ finished_kg: 0, ...local.confirmedOutput }, report),
+    personal_kg: personalKg, rate_rub_per_kg: rate,
+    payment_rub: Math.round(personalKg * rate * 100) / 100,
+    dust_kg: shiftDustGrams() / 1000
+  };
+}
+
+// ===== Отправка дельты (PRODUCTION / PARTY_CLOSE / SHIFT_CLOSE) =====
+async function pushDelta(eventType, closeOpts = null) {
+  if (!local.shiftAccepted || refreshingWork || reconcileTabState()) return false;
+  if (local.pendingProduction) {
+    if (!navigator.onLine) return false;
+    if (local.pendingProduction.report.event_type !== eventType) {
+      showNotice('Данные ожидают подтверждения. Повторите предыдущую отправку.', 'warning');
+      return false;
+    }
+    return resolvePendingProduction();
+  }
+  if (!batch && eventType !== 'SHIFT_CLOSE') { showNotice('Нет открытой партии'); return false; }
+  if (!navigator.onLine || !batchVerified) {
+    showNotice('Проверьте соединение.', 'warning');
+    return false;
+  }
+  if (eventType === 'SHIFT_CLOSE' && !await restoreMySession()) {
+    showNotice('Не удалось загрузить итоги смены. Проверьте соединение.', 'warning');
+    return false;
+  }
+  const si = getReportPeriod();
+  const defectKg = local.defects.reduce((s,d)=>s+d.kg,0);
+  if (eventType === 'SHIFT_CLOSE' && !await confirmShiftDust()) {
+    showNotice('Не удалось синхронизировать мешки. Проверьте соединение.', 'warning');
+    return false;
+  }
+
+  const { target, snap, dComp1, dComp2, dFin, dBox } = productionDelta(eventType, closeOpts);
   const deltaKg = dComp1+dComp2+dFin+dBox;
   const goodDelta = Math.max(0, deltaKg - defectKg);
 
@@ -1410,11 +1637,16 @@ async function pushDelta(eventType, closeOpts = null) {
     finished_to: batch&&batch.package_type==='mix'?target.last_finished:null,
     unit_from: batch&&batch.package_type==='box'&&target.last_unit>Math.max(snap.last_unit||0, personalStartBase('unit', snap))?Math.max(snap.last_unit||0, personalStartBase('unit', snap))+1:null,
     unit_to: batch&&batch.package_type==='box'?target.last_unit:null,
-    total_good_kg: goodDelta,
+    total_good_kg: goodDelta, earning_rate: local.earningRate ?? null,
     chips_kg: dComp1+dComp2,
     defect_kg: defectKg, defect_boxes: local.defects.reduce((s,d)=>s+d.count,0),
     dust_kg: 0, plan_kg: local.planKey === si.key && local.planLine === local.line && local.planKg > 0 ? local.planKg : null
   };
+
+  if (eventType === 'SHIFT_CLOSE') {
+    payload.handover_summary = buildShiftSummary(payload);
+    renderShiftSummary(payload.handover_summary);
+  }
 
   const update = batch ? (batch.package_type === 'mix'
     ? { last_comp1: target.last_comp1, last_comp2: target.last_comp2, last_finished: target.last_finished, active_component: activeComp }
@@ -1428,7 +1660,7 @@ async function pushDelta(eventType, closeOpts = null) {
   local.pendingProduction = {
     id: crypto.randomUUID(), report: payload, expected: batch ? snapshotOf(batch) : null, update
   };
-  saveLocal();
+  if (!saveLocal()) { reconcileTabState(); return false; }
   return resolvePendingProduction();
 }
 
@@ -1439,7 +1671,7 @@ async function resolvePendingProduction() {
     const { error } = await client.rpc('record_operator_production', {
       p_operation_id: operation.id, p_report: operation.report,
       p_expected: operation.expected, p_update: operation.update
-    });
+    }).abortSignal(AbortSignal.timeout(8000));
     if (error) throw error;
   } catch (error) {
     console.error('Ошибка отправки данных:', error);
@@ -1465,6 +1697,7 @@ async function resolvePendingProduction() {
   }
   myDeltaKg += Number(operation.report.total_good_kg) || 0;
   local.confirmedKg = myDeltaKg;
+  local.confirmedOutput = addShiftOutput(local.confirmedOutput || {}, operation.report);
   if (local.unitDrafts) delete local.unitDrafts[batchId];
   if (event === 'PARTY_CLOSE' && local.closeDrafts) delete local.closeDrafts[batchId];
   local.adjustmentsBatchId = null;
@@ -1476,7 +1709,7 @@ async function resolvePendingProduction() {
     Object.assign(local, {
       shiftAccepted: false, operator: '', handoverStatus: null, shiftKey: null,
       shiftStartISO: null, sessionId: null, productionStarts: null, cachedBatch: null, paceDraft: null,
-      unitDrafts: {}, closeDrafts: {}, activeComponents: {}, confirmedKg: 0
+      unitDrafts: {}, closeDrafts: {}, activeComponents: {}, confirmedKg: 0, confirmedOutput: {}, earningRate: null
     });
   }
   saveLocal();
@@ -1484,6 +1717,7 @@ async function resolvePendingProduction() {
   renderDefects();
   renderDust();
   if (event === 'SHIFT_CLOSE') {
+    recordOperatorRoute('handover_completed');
     showNotice('Смена сдана!' + (batchId ? ' Партия остаётся открытой для следующего оператора.' : ''));
     closeModal('modalSummary');
     setTimeout(() => location.reload(), 1200);
@@ -1631,6 +1865,7 @@ async function advancePaceMeasurement() {
 }
 
 async function sendPaceMeasurement() {
+  if (!serverReady()) { showNotice('Дождитесь подтверждения связи с сервером.', 'warning'); return; }
   paceSending = true;
   const controls = ['paceAction', 'paceRetry', 'paceCancel'].map(id => document.getElementById(id));
   controls.forEach(button => { button.disabled = true; });
@@ -1783,18 +2018,34 @@ function removeDefect(i){
 
 // ===== Сдача смены =====
 function openSummary() {
+  const { dComp1, dComp2, dFin, dBox } = productionDelta('SHIFT_CLOSE');
+  const defectKg = local.defects.reduce((sum, defect) => sum + defect.kg, 0);
+  const pending = local.pendingProduction?.report;
+  const summary = pending?.event_type === 'SHIFT_CLOSE' && pending.handover_summary
+    ? pending.handover_summary
+    : buildShiftSummary({
+        event_type: 'SHIFT_CLOSE', package_type: batch?.package_type,
+        delta_comp1_kg: dComp1, delta_comp2_kg: dComp2, delta_finished_kg: dFin, delta_boxes_kg: dBox,
+        total_good_kg: Math.max(0, dComp1 + dComp2 + dFin + dBox - defectKg)
+      });
+  renderShiftSummary(summary);
+  openModal('modalSummary');
+}
+
+function renderShiftSummary(summary) {
   const si = getReportPeriod();
-  const goodKg = myKgForDisplay(true);
-  const earned = goodKg * EARNING_RATE;
+  const breakdown = [['comp1_kg', 'Компонент №1'], ['comp2_kg', 'Компонент №2'], ['finished_kg', 'Готовая краска']];
   document.getElementById('summaryRows').innerHTML = `
     <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Линия / Смена:</span><b>№${local.line} (${si.name})</b></div>
     <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Оператор:</span><b>${local.operator}</b></div>
     <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Партия:</span><b>${batch?batch.batch_number+' (останется открытой)':'нет открытой'}</b></div>
     <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Код продукта:</span><b>${batch?(batch.product_code||'—'):'—'}</b></div>
-    <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Ваша выработка:</span><b class="text-[#34d399]">${goodKg} кг</b></div>
-    <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Пыль за смену</span><b id="summaryDustTotal">${formatDust(shiftDustGrams())}</b></div>
-    <div class="flex justify-between py-1"><span class="text-gray-400">Стимулирующие выплаты:</span><b class="text-[#38bdf8]">${Math.round(earned)} ₽</b></div>`;
-  openModal('modalSummary');
+    ${breakdown.filter(([key]) => summary[key] != null).map(([key, label]) =>
+      `<div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">${label}</span><b>${summary[key]} ${weightUnit()}</b></div>`).join('')}
+    <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Ваша выработка:</span><b class="text-[#34d399]">${summary.personal_kg} ${weightUnit()}</b></div>
+    <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Пыль за смену</span><b id="summaryDustTotal">${formatDust(summary.dust_kg * 1000)}</b></div>
+    <div class="flex justify-between py-1 border-b border-[#1c2742]"><span class="text-gray-400">Тариф</span><b>${formatEarning(summary.rate_rub_per_kg)} ₽/${weightUnit()}</b></div>
+    <div class="flex justify-between py-1"><span class="text-gray-400">Стимулирующие выплаты:</span><b class="text-[#38bdf8]">${formatEarning(summary.payment_rub)} ₽</b></div>`;
 }
 
 async function submitFinalShift() {
@@ -1853,15 +2104,27 @@ async function loadStats() {
     const day = [...shifts].filter(key => key.endsWith('|ДЕНЬ')).length;
     const night = [...shifts].filter(key => key.endsWith('|НОЧЬ')).length;
     // кг: новые записи считаем по дельтам, старые (без shift_key) — по снимку SHIFT_CLOSE/PARTY_CLOSE
-    let kg=0;
-    rows.forEach(({ row: r })=>{
-      if (r.shift_key) {
-        kg += (+r.delta_comp1_kg||0)+(+r.delta_comp2_kg||0)+(+r.delta_finished_kg||0)+(+r.delta_boxes_kg||0)-(+r.defect_kg||0);
+    let legacyKg = 0;
+    const ratedSessions = new Map();
+    rows.forEach(({ row: r, key })=>{
+      if (r.earning_rate != null) {
+        const session = r.operator_session_id || JSON.stringify([key, r.line_number, r.earning_rate]);
+        const totals = ratedSessions.get(session) || { kg: 0, rate: Number(r.earning_rate) };
+        totals.kg += Number(r.total_good_kg) || 0;
+        if (r.handover_summary) totals.payment = Number(r.handover_summary.payment_rub);
+        ratedSessions.set(session, totals);
+      } else if (r.shift_key) {
+        legacyKg += (+r.delta_comp1_kg||0)+(+r.delta_comp2_kg||0)+(+r.delta_finished_kg||0)+(+r.delta_boxes_kg||0)-(+r.defect_kg||0);
       } else if (r.event_type!=='PRODUCTION') {
-        const k=+r.total_good_kg||0; kg+=k;
+        legacyKg += Number(r.total_good_kg) || 0;
       }
     });
-    const earned = Math.max(0, kg) * EARNING_RATE;
+    let kg = Math.max(0, legacyKg);
+    let earned = kg * LEGACY_EARNING_RATE;
+    for (const totals of ratedSessions.values()) {
+      kg += totals.kg;
+      earned += totals.payment ?? Math.round(totals.kg * totals.rate * 100) / 100;
+    }
     document.getElementById('stDayShifts').innerText = day;
     document.getElementById('stNightShifts').innerText = night;
     document.getElementById('stPaintKg').innerText = Math.max(0,kg).toLocaleString('ru-RU')+' кг';
@@ -1869,20 +2132,29 @@ async function loadStats() {
   } catch(e){ console.error(e); }
 }
 
-let planRequest = 0;
+const planRequests = new Map();
 
-async function loadPlanFromCloud() {
-  const request = ++planRequest;
-  const si = getReportPeriod();
+function loadPlanFromCloud() {
+  if (!navigator.onLine || !stateIsCurrent()) return;
+  const period = getReportPeriod();
   const line = local.line;
+  const sessionId = local.sessionId;
+  const key = JSON.stringify([line, period.key, sessionId]);
+  if (!planRequests.has(key)) {
+    planRequests.set(key, fetchLinePlan(period, line, sessionId).finally(() => planRequests.delete(key)));
+  }
+  return planRequests.get(key);
+}
+
+async function fetchLinePlan(si, line, sessionId) {
   try {
     const [plan, lineKg] = await Promise.all([
       client.from('shift_plans').select('plan_kg')
-        .eq('plan_date', si.planDate).eq('shift', si.name).eq('line_number', line).limit(1),
+        .eq('plan_date', si.planDate).eq('shift', si.name).eq('line_number', line).limit(1).abortSignal(AbortSignal.timeout(8000)),
       readLineProduction(line, si.key)
     ]);
     if (plan.error) throw plan.error;
-    if (request !== planRequest || line !== local.line || si.key !== getReportPeriod().key) return;
+    if (!stateIsCurrent() || line !== local.line || sessionId !== local.sessionId || si.key !== getReportPeriod().key) return;
     const planKg = Number(plan.data?.[0]?.plan_kg) || 0;
     Object.assign(local, { planKg, planKey: si.key, planLine: line });
     saveLocal();
@@ -1899,7 +2171,7 @@ async function readLineProduction(line, key) {
     const { data, error } = await client.from('shift_reports').select('total_good_kg')
       .eq('line_number', line).eq('shift_key', key)
       .in('event_type', ['PRODUCTION', 'PARTY_CLOSE', 'SHIFT_CLOSE'])
-      .order('id').range(offset, offset + pageSize - 1);
+      .order('id').range(offset, offset + pageSize - 1).abortSignal(AbortSignal.timeout(8000));
     if (error) throw error;
     const rows = data || [];
     kg += rows.reduce((sum, row) => sum + (Number(row.total_good_kg) || 0), 0);
@@ -1991,6 +2263,7 @@ const PRIMATEK_I18N = {
     "Сводка сдачи смены":"Smenani topshirish hisoboti","Партия останется открытой для следующего оператора.":"Partiya keyingi operator uchun ochiq qoladi.",
     "Подтвердить и сдать":"Tasdiqlash va topshirish","Назад":"Orqaga","Моя выработка":"Mening ishlab chiqarishim",
     "С даты":"Boshlanish sanasi","По дату":"Tugash sanasi","Дневные смены":"Kunduzgi smenalar","Ночные смены":"Tungi smenalar",
+    "Стимулирующие выплаты:":"Rag‘batlantirish to‘lovi:","Готовая краска":"Tayyor bo‘yoq","Компонент №1":"1-komponent","Компонент №2":"2-komponent","Тариф":"Tarif","Не удалось загрузить итоги смены. Проверьте соединение.":"Smena yakunlari yuklanmadi. Ulanishni tekshiring.",
     "Произведено краски":"Ishlab chiqarilgan bo‘yoq","Закрыть":"Yopish","Ваша выработка:":"Sizning ishlab chiqarishingiz:",
     "нет открытой":"ochiq partiya yo‘q","Смена сдана!":"Smena topshirildi!","Отправка...":"Yuborilmoqda...",
     "Сначала введите фамилию!":"Avval familiyangizni kiriting!","Выберите причину поломки...":"Nosozlik sababini tanlang...",
@@ -2048,6 +2321,7 @@ const PRIMATEK_I18N = {
     "Сводка сдачи смены":"Ҷамъбасти супоридани баст","Партия останется открытой для следующего оператора.":"Партия барои оператори навбатӣ кушода мемонад.",
     "Подтвердить и сдать":"Тасдиқ ва супоридан","Назад":"Бозгашт","Моя выработка":"Истеҳсоли ман",
     "С даты":"Аз санаи","По дату":"То санаи","Дневные смены":"Бастҳои рӯзона","Ночные смены":"Бастҳои шабона",
+    "Стимулирующие выплаты:":"Пардохти ҳавасмандгардонӣ:","Готовая краска":"Ранги тайёр","Компонент №1":"Ҷузъи №1","Компонент №2":"Ҷузъи №2","Тариф":"Тариф","Не удалось загрузить итоги смены. Проверьте соединение.":"Ҷамъбасти баст бор нашуд. Пайвастро санҷед.",
     "Произведено краски":"Ранги истеҳсолшуда","Закрыть":"Пӯшидан","Ваша выработка:":"Истеҳсоли шумо:",
     "нет открытой":"партияи кушода нест","Смена сдана!":"Баст супорида шуд!","Отправка...":"Фиристода мешавад...",
     "Сначала введите фамилию!":"Аввал насаби худро ворид кунед!","Выберите причину поломки...":"Сабаби вайрониро интихоб кунед...",
@@ -2068,7 +2342,11 @@ function setPrimatekLanguage(lang) {
   localStorage.setItem(PRIMATEK_LANG_KEY, lang);
   applyPrimatekLanguage();
   renderDust();
-  if (local.shiftAccepted) loadPlanFromCloud();
+  if (local.shiftAccepted) {
+    calculateProduction();
+    if (document.getElementById('modalSummary').classList.contains('open')) openSummary();
+    loadPlanFromCloud();
+  }
 }
 const PRIMATEK_TEXT_STATE = new WeakMap();
 function applyPrimatekLanguage() {
