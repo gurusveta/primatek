@@ -230,8 +230,17 @@ before(async () => {
     if (pathname === '/test-api') {
       let body = '';
       for await (const chunk of request) body += chunk;
+      const call = JSON.parse(body);
+      if (database.loseHandoverResponse && call.table === 'shift_reports' &&
+          call.method === 'insert' && call.args.rows[0].operation_id) {
+        const { commit } = database.loseHandoverResponse;
+        database.loseHandoverResponse = null;
+        if (commit) handleRequest(call);
+        response.destroy();
+        return;
+      }
       response.setHeader('content-type', 'application/json');
-      response.end(JSON.stringify(handleRequest(JSON.parse(body))));
+      response.end(JSON.stringify(handleRequest(call)));
     } else if (pathname === '/mock-sdk.js' || pathname === '/mock-css.js') {
       response.setHeader('content-type', 'text/javascript');
       response.end(pathname === '/mock-sdk.js' ? mockSDK : '');
@@ -1233,9 +1242,11 @@ for (const [date, times, previous, incoming] of [
       const accepted = await localState(page);
       await page.waitForFunction(() => document.getElementById('linePlanPercent').innerText === '0%');
       await page.reload();
+      await page.waitForFunction(() => local.shiftAccepted && !refreshingWork && planRequests.size === 0 && !dustSync);
       if (index < 2) await page.clock.fastForward((index ? 1 : 20) * 60000 + 1000);
       await page.reload();
       await page.waitForFunction(() => document.getElementById('linePlanPercent').innerText === '0%');
+      await page.waitForFunction(() => !refreshingWork && planRequests.size === 0 && !dustSync);
       assert.equal((await localState(page)).shiftKey, incoming);
       assert.equal((await localState(page)).sessionId, accepted.sessionId);
       assert.equal(await page.locator('#statDonePlan').innerText(), '0 кг');
@@ -1269,20 +1280,14 @@ test('open handover form requires confirmation again when the outgoing selection
 for (const committed of [false, true]) {
   test('uncertain handover survives restart with original session, committed=' + committed, async t => {
     const { page } = await openApp(t, '2026-12-01T19:40:00+03:00');
-    await page.route('**/test-api', async route => {
-      const { method, table } = route.request().postDataJSON();
-      if (table === 'shift_reports' && method === 'insert') {
-        if (committed) await route.fetch();
-        await route.abort('failed');
-      } else await route.continue();
-    });
-    await page.locator('#operatorName').fill('Тест Оператор');
+    database.loseHandoverResponse = { commit: committed };
     await page.evaluate(() => selectHandoverStatus('В РАБОТЕ', document.querySelector('.hand-btn')));
+    await page.locator('#operatorName').fill('Тест Оператор');
+    await page.waitForFunction(() => !document.getElementById('btnAcceptHandover').disabled);
     await page.evaluate(() => acceptHandover());
     const pending = (await localState(page)).pendingHandover;
-    assert.ok(pending);
+    assert.ok(pending, await page.locator('#primatekNoticeText').innerText());
     assert.equal(database.reports.length, Number(committed));
-    await page.unroute('**/test-api');
     await page.clock.setSystemTime(new Date('2026-12-01T20:01:00+03:00'));
     await page.reload();
     await page.waitForFunction(() => local.shiftAccepted && batchVerified && !refreshingWork);
