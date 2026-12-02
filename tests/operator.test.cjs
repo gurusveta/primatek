@@ -1160,10 +1160,10 @@ test('operator keeps independent shifts, parties and dust on lines 2 and 4 and c
   const dashboard = await page.context().newPage();
   await dashboard.goto(url + '/docs/dashboard.html');
   await dashboard.evaluate(() => openSupervisorReport('2026-11-27|ДЕНЬ'));
-  const boxLine = dashboard.locator('.report-table tr').filter({ hasText: '№2' });
+  const boxLine = dashboard.locator('.report-table tr').filter({ has: dashboard.getByRole('cell', { name: '№2', exact: true }) });
   await boxLine.getByText('Итог оператора').click();
   assert.match(await boxLine.innerText(), /Готовая краска · 40 кг[\s\S]+60,00 ₽/);
-  const line = dashboard.locator('.report-table tr').filter({ hasText: '№4' });
+  const line = dashboard.locator('.report-table tr').filter({ has: dashboard.getByRole('cell', { name: '№4', exact: true }) });
   assert.match(await line.innerText(), /80 кг\s+100 кг\s+40 кг\s+60 кг/);
   await line.getByText('Итог оператора').click();
   assert.match(await line.innerText(), /Личная выработка · 180 кг[\s\S]+1,50 ₽\/кг[\s\S]+270,00 ₽/);
